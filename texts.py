@@ -90,7 +90,7 @@ UK = dict(
     REPLACE_REQUEST="🔄 <b>Потрібна заміна</b>\n{day} <b>{date}</b>, {slot}\nЗамість: {name}\n\n"
                     "Хто може - натисніть кнопку 👇",
     BTN_CAN_REPLACE="🙋 Можу замінити",
-    REPLACE_DONE_GROUP="✅ <b>Заміну знайдено</b>\n{day} {date}, {slot}\n{sub} замість {name}. Дякуємо!",
+    REPLACE_DONE_GROUP="<s>🔄 Потрібна заміна\n{day} {date}, {slot}\nЗамість: {name}</s>\n\n✅ Замінює <b>{sub}</b>. Дякуємо!",
     REPLACE_DONE_REQUESTER="✅ Вас замінить <b>{sub}</b>: {day} {date}, {slot}.",
     REPLACE_DONE_SUB="✅ Дякуємо! Ви замінюєте {name}: <b>{day} {date}, {slot}</b>. Це вже в розкладі.",
     REPLACE_TAKEN="Заміну вже знайдено 🙂",
@@ -215,7 +215,7 @@ RU = dict(
     REPLACE_REQUEST="🔄 <b>Нужна замена</b>\n{day} <b>{date}</b>, {slot}\nВместо: {name}\n\n"
                     "Кто может - нажмите кнопку 👇",
     BTN_CAN_REPLACE="🙋 Могу заменить",
-    REPLACE_DONE_GROUP="✅ <b>Замена найдена</b>\n{day} {date}, {slot}\n{sub} вместо {name}. Спасибо!",
+    REPLACE_DONE_GROUP="<s>🔄 Нужна замена\n{day} {date}, {slot}\nВместо: {name}</s>\n\n✅ Заменяет <b>{sub}</b>. Спасибо!",
     REPLACE_DONE_REQUESTER="✅ Вас заменит <b>{sub}</b>: {day} {date}, {slot}.",
     REPLACE_DONE_SUB="✅ Спасибо! Вы заменяете {name}: <b>{day} {date}, {slot}</b>. Это уже в расписании.",
     REPLACE_TAKEN="Замена уже найдена 🙂",

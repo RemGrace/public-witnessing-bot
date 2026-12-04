@@ -314,7 +314,7 @@ async def mark_stale(bot, msg):
     if not msg or not msg.text:
         return
     with lang(GROUP_LANG if msg.chat.id == GROUP_ID else LANG.get()), suppress(TelegramError):
-        await msg.edit_text(f"{msg.text_html}\n\n{T.REPLACE_STALE_MARK}", reply_markup=None)
+        await msg.edit_text(f"<s>{msg.text_html}</s>\n\n{T.REPLACE_STALE_MARK}", reply_markup=None)
 
 
 async def can_replace(update: Update, ctx, a):
