@@ -7,6 +7,8 @@ Wants=network-online.target
 [Service]
 User=standbot
 WorkingDirectory=/opt/public-witnessing-bot
+StateDirectory=stand-bot
+Environment=STATE_FILE=/var/lib/stand-bot/%i.pickle
 ExecStart=/opt/public-witnessing-bot/.venv/bin/python bot.py /etc/stand-bot/%i.env
 Restart=always
 RestartSec=10

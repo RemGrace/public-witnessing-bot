@@ -5,3 +5,4 @@ __pycache__/
 !.env.example
 *.json
 schedule.png
+bot_state.pickle
