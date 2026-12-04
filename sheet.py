@@ -1,0 +1,254 @@
+"""Google-таблиця як єдине джерело правди: розбір сітки, записи, очищення.
+
+Формат клітинки:
+  "Прізвище Ім'я"                         - щотижня
+  "Прізвище Ім'я 12.12"                   - разово на дату
+  "Прізвище Ім'я (12.12 заміна: Інший І.)" - щотижня, але 12.12 замість нього інший
+"""
+import os
+import re
+from dataclasses import dataclass, field, replace
+from datetime import date, datetime
+from zoneinfo import ZoneInfo
+
+DAY_PREFIXES = [("пон",), ("вів", "вто"), ("сер", "сре"), ("чет",),
+                ("п'я", "пят", "пя"), ("суб",), ("нед", "вос")]
+SLOT_RE = re.compile(r"(\d{1,2})[:.](\d{2})\s*[-–—]\s*(\d{1,2})[:.](\d{2})")
+REPL_RE = re.compile(r"^(.+?)\s*\((\d{1,2})\.(\d{1,2})\s*заміна:\s*(.+?)\)\s*$", re.I)
+ONCE_RE = re.compile(r"^(.+?)\s+(\d{1,2})\.(\d{1,2})\.?$")
+
+
+def _apos(s: str) -> str:
+    return re.sub(r"[ʼ’`´]", "'", s)
+
+
+def name_key(name: str) -> frozenset:
+    """«Боршош Денис» == «Денис Боршош»: порядок слів і регістр не важливі."""
+    return frozenset(_apos(name).lower().split())
+
+
+def same_person(a: str, b: str) -> bool:
+    return bool(a.strip()) and name_key(a) == name_key(b)
+
+
+def resolve_date(day: int, month: int, today: date) -> date:
+    """Дата без року: найближча до сьогодні (грудень у січні - минулий рік)."""
+    options = [date(y, month, day) for y in (today.year - 1, today.year, today.year + 1)]
+    return min(options, key=lambda d: abs((d - today).days))
+
+
+@dataclass
+class Slot:
+    start: str          # "14:00"
+    end: str
+    rows: list          # 0-based індекси рядків блоку
+
+    @property
+    def key(self) -> str:
+        return self.start.replace(":", "")
+
+    @property
+    def label(self) -> str:
+        return f"{self.start}–{self.end}"
+
+
+@dataclass
+class Entry:
+    row: int
+    col: int
+    weekday: int
+    slot: Slot
+    name: str
+    kind: str                  # weekly | once | replaced
+    date: date | None = None   # для once / replaced
+    sub: str = ""              # хто замінює (replaced)
+
+    @property
+    def text(self) -> str:
+        if self.kind == "once":
+            return f"{self.name} {self.date:%d.%m}"
+        if self.kind == "replaced":
+            return f"{self.name} ({self.date:%d.%m} заміна: {self.sub})"
+        return self.name
+
+    def person_on(self, d: date) -> str | None:
+        """Хто фактично стоїть у цій клітинці в дату d."""
+        if self.kind == "once":
+            return self.name if self.date == d else None
+        if self.kind == "replaced" and self.date == d:
+            return self.sub
+        return self.name
+
+
+def parse_cell(text: str, today: date) -> tuple:
+    """-> (kind, name, date, sub)"""
+    text = " ".join(text.split())
+    for regex, kind in ((REPL_RE, "replaced"), (ONCE_RE, "once")):
+        m = regex.match(text)
+        if m:
+            try:
+                d = resolve_date(int(m[2]), int(m[3]), today)
+            except ValueError:   # 31.02 і т.п. - вважаємо просто текстом
+                break
+            return kind, m[1].strip(), d, (m[4].strip() if kind == "replaced" else "")
+    return "weekly", text, None, ""
+
+
+@dataclass
+class Grid:
+    days: dict                  # col -> weekday (0=Пн)
+    slots: list
+    cells: dict = field(default_factory=dict)   # (row, col) -> text
+    today: date = None
+
+    def col_of(self, weekday: int) -> int:
+        return next(c for c, w in self.days.items() if w == weekday)
+
+    def slot_by_key(self, key: str) -> Slot:
+        return next(s for s in self.slots if s.key == key)
+
+    def entries(self, weekday=None, slot=None) -> list:
+        out = []
+        for s in self.slots:
+            if slot and s.key != slot.key:
+                continue
+            for col, w in self.days.items():
+                if weekday is not None and w != weekday:
+                    continue
+                for r in s.rows:
+                    text = self.cells.get((r, col), "").strip()
+                    if text:
+                        kind, name, d, sub = parse_cell(text, self.today)
+                        out.append(Entry(r, col, w, s, name, kind, d, sub))
+        return out
+
+    def entry_at(self, row: int, col: int):
+        return next((e for e in self.entries() if (e.row, e.col) == (row, col)), None)
+
+    def free_cells(self, weekday: int, slot: Slot) -> list:
+        col = self.col_of(weekday)
+        return [(r, col) for r in slot.rows if not self.cells.get((r, col), "").strip()]
+
+    def people_on(self, d: date, slot: Slot) -> list:
+        return [p for e in self.entries(d.weekday(), slot) if (p := e.person_on(d))]
+
+    def of_person(self, name: str) -> list:
+        """Записи людини: свої клітинки + де вона когось замінює."""
+        return [e for e in self.entries()
+                if same_person(e.name, name) or (e.kind == "replaced" and same_person(e.sub, name))]
+
+    def cleanup_changes(self) -> list:
+        """Минулі разові записи стерти, минулі заміни зняти. -> [(row, col, new_text)]"""
+        out = []
+        for e in self.entries():
+            if e.date and e.date < self.today:
+                out.append((e.row, e.col, "" if e.kind == "once" else e.name))
+        return out
+
+    def rename_changes(self, old: str, new: str) -> list:
+        out = []
+        for e in self.of_person(old):
+            e2 = replace(e, name=new if same_person(e.name, old) else e.name,
+                         sub=new if same_person(e.sub, old) else e.sub)
+            out.append((e.row, e.col, e2.text))
+        return out
+
+
+def _weekday(header: str):
+    h = _apos(header).strip().lower()
+    return next((i for i, ps in enumerate(DAY_PREFIXES) if h.startswith(ps)), None)
+
+
+def parse_grid(values: list, merges: list, today: date) -> Grid:
+    """values - рядки листа; merges - об'єднання з Sheets API (0-based, end exclusive)."""
+    days = {}
+    for row in values:
+        found = {c: w for c, v in enumerate(row) if c and (w := _weekday(v)) is not None}
+        if len(found) >= 5:
+            days = found
+            break
+    if not days:
+        raise ValueError("Не знайдено рядок з днями тижня")
+
+    labels = [(r, m) for r, row in enumerate(values) if row and (m := SLOT_RE.search(row[0]))]
+    slots = []
+    for i, (r, m) in enumerate(labels):
+        merged = next((g for g in merges if g.get("startColumnIndex", 0) == 0
+                       and g["startRowIndex"] == r and g["endRowIndex"] - r > 1), None)
+        if merged:
+            end = merged["endRowIndex"]
+        else:  # ponytail: без об'єднання блок триває до наступної мітки або 4 рядки
+            end = labels[i + 1][0] if i + 1 < len(labels) else min(r + 4, len(values))
+        slots.append(Slot(f"{int(m[1]):02}:{m[2]}", f"{int(m[3]):02}:{m[4]}", list(range(r, end))))
+
+    cells = {(r, c): v for r, row in enumerate(values) for c, v in enumerate(row) if c in days}
+    return Grid(days, slots, cells, today)
+
+
+# ---------- робота з Google API ----------
+
+MEMBERS_HEADER = ["tg_id", "username", "Ім'я", "Сповіщення", "Зареєстровано"]
+LOG_HEADER = ["Час", "tg_id", "Ім'я", "Дія"]
+
+
+class Store:
+    def __init__(self, creds_path: str, sheet_id: str, grid_title: str = "NEW"):
+        import gspread
+        from gspread.utils import rowcol_to_a1
+        self._a1 = rowcol_to_a1
+        self.sh = gspread.service_account(filename=creds_path).open_by_key(sheet_id)
+        self.ws = self.sh.worksheet(grid_title)
+        self.members_ws = self._tab("Учасники", MEMBERS_HEADER)
+        self.log_ws = self._tab("Журнал", LOG_HEADER)
+
+    def _tab(self, title, header):
+        import gspread
+        try:
+            ws = self.sh.worksheet(title)
+        except gspread.WorksheetNotFound:
+            ws = self.sh.add_worksheet(title, rows=1000, cols=len(header))
+        if not ws.acell("A1").value:
+            ws.update([header], "A1")
+        return ws
+
+    def grid(self, today: date) -> Grid:
+        values = self.ws.get_all_values()
+        meta = self.sh.fetch_sheet_metadata(params={"fields": "sheets(properties.sheetId,merges)"})
+        sheet = next(s for s in meta["sheets"] if s["properties"]["sheetId"] == self.ws.id)
+        return parse_grid(values, sheet.get("merges", []), today)
+
+    def write(self, changes: list):
+        """changes: [(row, col, text)] 0-based. RAW - щоб «05.12» не стало датою."""
+        if changes:
+            self.ws.batch_update([{"range": self._a1(r + 1, c + 1), "values": [[t]]} for r, c, t in changes],
+                                 value_input_option="RAW")
+
+    # --- учасники ---
+    def member(self, tg_id: int):
+        for i, row in enumerate(self.members_ws.get_all_values()[1:], start=2):
+            if row and row[0] == str(tg_id):
+                row += [""] * (5 - len(row))
+                return {"row": i, "tg_id": tg_id, "username": row[1], "name": row[2], "notify": row[3] != "ні"}
+        return None
+
+    def save_member(self, tg_id: int, username: str, name: str):
+        m = self.member(tg_id)
+        if m:
+            self.members_ws.update([[username or "", name]], f"B{m['row']}")
+        else:
+            self.members_ws.append_row([str(tg_id), username or "", name, "так", _now()],
+                                       value_input_option="RAW")
+
+    def log(self, tg_id, name, action):
+        self.log_ws.append_row([_now(), str(tg_id), name, action], value_input_option="RAW")
+
+
+TZ = ZoneInfo(os.environ.get("TZ_NAME", "Europe/Kyiv"))
+
+
+def today() -> date:
+    return datetime.now(TZ).date()
+
+
+def _now():
+    return datetime.now(TZ).strftime("%Y-%m-%d %H:%M")
