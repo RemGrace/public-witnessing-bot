@@ -42,6 +42,8 @@ The Google service account needs the Sheets API and editor access to the sheet. 
 
 One codebase serves several groups: run one process per group, each with its own `.env` (`python bot.py /path/to/group.env`). On a server use the systemd template `deploy/stand-bot@.service`: put the config in `/etc/stand-bot/<name>.env` and run `systemctl enable --now stand-bot@<name>`.
 
+New server (Debian/Ubuntu, as root): `sh deploy/setup.sh` adds swap, the `standbot` user, the code in `/opt/public-witnessing-bot` and the service template; run it again to update.
+
 ## License
 
 MIT
