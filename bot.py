@@ -21,7 +21,7 @@ def load_env(path):
 load_env(sys.argv[1] if len(sys.argv) > 1 else ".env")
 
 from telegram import (BotCommand, InlineKeyboardButton as Btn, InlineKeyboardMarkup as Kb,  # noqa: E402
-                      ReplyKeyboardMarkup, Update)
+                      ReplyKeyboardMarkup, ReplyKeyboardRemove, Update)
 from telegram.constants import ParseMode  # noqa: E402
 from telegram.error import TelegramError  # noqa: E402
 from telegram.ext import (Application, CallbackQueryHandler, CommandHandler, ContextTypes,  # noqa: E402
@@ -144,7 +144,7 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     m = store.member(u.id)
     if not m:
         ctx.user_data["await_name"] = True
-        return await update.message.reply_text(T.ASK_NAME)
+        return await update.message.reply_text(T.ASK_NAME, reply_markup=ReplyKeyboardRemove())
     admin = await is_admin(ctx.bot, u.id)
     await update.message.reply_text(T.WELCOME_BACK.format(name=m["name"]), reply_markup=menu(admin))
     if ctx.args and ctx.args[0] == "signup":
@@ -285,7 +285,7 @@ async def can_replace(update: Update, ctx, a):
         return await q.answer(T.REPLACE_SELF, show_alert=True)
     if any(same_person(p, m["name"]) for p in grid.people_on(d, e.slot)):
         return await q.answer(T.ALREADY, show_alert=True)
-    store.write([(row, col, with_sub(e, d, m["name"]))])
+    store.write([with_sub(e, d, m["name"])])
     store.log(m["tg_id"], m["name"], f"заміна за {e.name}: {ddmm(d)} {e.slot.label}")
     args = dict(day=T.DAYS_FULL[e.weekday], date=ddmm(d), slot=e.slot.label, name=e.name, sub=m["name"])
     await q.answer("✅")
@@ -307,16 +307,20 @@ async def can_replace(update: Update, ctx, a):
 def today_message(grid, d):
     lines, kb = [], []
     for s in grid.slots:
+        if ended(d, s):
+            continue
         people = grid.people_on(d, s)
         need = MIN_PEOPLE - len(people)
         names = ", ".join(people) or T.NOBODY
         if need > 0:
             lines.append(T.TODAY_LINE_LOW.format(slot=s.label, people=names, n=need))
-            if grid.free_cells(d.weekday(), s) and not ended(d, s):
+            if grid.free_cells(d.weekday(), s):
                 kb.append([Btn(T.BTN_TODAY.format(slot=s.label), callback_data=f"t:{d:%Y%m%d}:{s.key}")])
         else:
             lines.append(T.TODAY_LINE_OK.format(slot=s.label, people=names))
-    text = T.TODAY_POST.format(day=T.DAYS_FULL[d.weekday()], date=ddmm(d), items="\n".join(lines))
+    if not lines:
+        return None, None, False
+    text =T.TODAY_POST.format(day=T.DAYS_FULL[d.weekday()], date=ddmm(d), items="\n".join(lines))
     return text + (T.TODAY_FOOTER if kb else T.TODAY_ALL_GOOD), Kb(kb) if kb else None, bool(kb)
 
 
@@ -326,7 +330,7 @@ async def post_today(ctx, force=False):
     if d.weekday() not in grid.days.values():
         return None
     text, kb, needed = today_message(grid, d)
-    if needed or force:
+    if text and (needed or force):
         return await to_group(ctx.bot, TOPIC_TODAY, text, kb)
 
 
@@ -338,8 +342,10 @@ async def today_signup(update: Update, ctx, a):
     d = datetime.strptime(a[0], "%Y%m%d").date()
     grid = store.grid(today())
     s = grid.slot_by_key(a[1])
-    if d != today() or any(same_person(p, m["name"]) for p in grid.people_on(d, s)):
-        return await q.answer(T.ALREADY if d == today() else T.STALE, show_alert=True)
+    if d != today() or not s or ended(d, s):
+        return await q.answer(T.STALE, show_alert=True)
+    if any(same_person(p, m["name"]) for p in grid.people_on(d, s)):
+        return await q.answer(T.ALREADY, show_alert=True)
     free = grid.free_cells(d.weekday(), s)
     if not free:
         return await q.answer(T.FULL, show_alert=True)
@@ -456,7 +462,7 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         if a[0] == "cleanup":
             return await q.message.reply_text(T.CLEANUP_DONE.format(n=cleanup()))
         if a[0] == "repl":
-            return await q.message.reply_text(T.PICK_DAY, reply_markup=days_kb(grid, "ad:d"))
+            return await q.message.reply_text(T.ADMIN_PICK_DAY, reply_markup=days_kb(grid, "ad:d"))
         if a[0] == "d":
             w = int(a[1])
             rows = [[Btn(s.label, callback_data=f"ad:s:{w}:{s.key}")] for s in grid.slots]

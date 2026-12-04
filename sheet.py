@@ -3,8 +3,10 @@
 Формат клітинки:
   "Прізвище Ім'я"                         - щотижня
   "Прізвище Ім'я 12.12"                   - разово на дату
-  "Прізвище Ім'я (12.12 → Інший Ім'я)"   - щотижня, але 12.12 замість нього інший
-                                           (старий запис «(12.12 заміна: …)» теж читається)
+  "Інший Ім'я 12.12" + примітка «замість: Прізвище Ім'я»
+                                         - заміна: 12.12 стоїть інший, потім клітинка
+                                           повертається до «Прізвище Ім'я»
+  "Прізвище Ім'я (12.12 → Інший Ім'я)"   - те саме, написане вручну (теж читається)
 """
 import os
 import re
@@ -17,6 +19,7 @@ DAY_PREFIXES = [("пон",), ("вів", "вто"), ("сер", "сре"), ("че�
 SLOT_RE = re.compile(r"(\d{1,2})[:.](\d{2})\s*[-–—]\s*(\d{1,2})[:.](\d{2})")
 REPL_RE = re.compile(r"^(.+?)\s*\((\d{1,2})\.(\d{1,2})\s*(?:→|->|заміна:)\s*(.+?)\)\s*$", re.I)
 ONCE_RE = re.compile(r"^(.+?)\s+(\d{1,2})\.(\d{1,2})\.?$")
+NOTE_RE = re.compile(r"^\s*замість:\s*(.+?)\s*$", re.I)
 
 
 def _apos(s: str) -> str:
@@ -68,9 +71,17 @@ class Entry:
     def text(self) -> str:
         if self.kind == "once":
             return f"{self.name} {self.date:%d.%m}"
-        if self.kind == "replaced":
-            return f"{self.name} ({self.date:%d.%m} → {self.sub})"
+        if self.kind == "replaced":   # у клітинці той, хто фактично стоїть; постійний - у примітці
+            return f"{self.sub} {self.date:%d.%m}"
         return self.name
+
+    @property
+    def note(self) -> str:
+        return f"замість: {self.name}" if self.kind == "replaced" else ""
+
+    @property
+    def change(self) -> tuple:
+        return self.row, self.col, self.text, self.note
 
     def person_on(self, d: date) -> str | None:
         """Хто фактично стоїть у цій клітинці в дату d."""
@@ -101,6 +112,7 @@ class Grid:
     slots: list
     cells: dict = field(default_factory=dict)   # (row, col) -> text
     today: date = None
+    notes: dict = field(default_factory=dict)   # (row, col) -> примітка
 
     def col_of(self, weekday: int) -> int:
         return next(c for c, w in self.days.items() if w == weekday)
@@ -120,6 +132,9 @@ class Grid:
                     text = self.cells.get((r, col), "").strip()
                     if text:
                         kind, name, d, sub = parse_cell(text, self.today)
+                        note = NOTE_RE.match(self.notes.get((r, col), ""))
+                        if kind == "once" and note:
+                            kind, name, sub = "replaced", note[1], name
                         out.append(Entry(r, col, w, s, name, kind, d, sub))
         return out
 
@@ -139,7 +154,7 @@ class Grid:
                 if same_person(e.name, name) or (e.kind == "replaced" and same_person(e.sub, name))]
 
     def cleanup_changes(self) -> list:
-        """Минулі разові записи стерти, минулі заміни зняти. -> [(row, col, new_text)]"""
+        """Минулі разові записи стерти, минулі заміни зняти. -> [(row, col, text)] (примітку стерти)"""
         out = []
         for e in self.entries():
             if e.date and e.date < self.today:
@@ -151,13 +166,15 @@ class Grid:
         for e in self.of_person(old):
             e2 = replace(e, name=new if same_person(e.name, old) else e.name,
                          sub=new if same_person(e.sub, old) else e.sub)
-            out.append((e.row, e.col, e2.text))
+            out.append(e2.change)
         return out
 
 
-def with_sub(e: Entry, d: date, sub: str) -> str:
-    """Текст клітинки після того, як sub погодився замінити e в дату d."""
-    return f"{sub} {d:%d.%m}" if e.kind == "once" else replace(e, kind="replaced", date=d, sub=sub).text
+def with_sub(e: Entry, d: date, sub: str) -> tuple:
+    """Зміна клітинки (row, col, text, note) після того, як sub погодився замінити e в дату d."""
+    if e.kind == "once":
+        return e.row, e.col, f"{sub} {d:%d.%m}"
+    return replace(e, kind="replaced", date=d, sub=sub).change
 
 
 def _weekday(header: str):
@@ -165,7 +182,7 @@ def _weekday(header: str):
     return next((i for i, ps in enumerate(DAY_PREFIXES) if h.startswith(ps)), None)
 
 
-def parse_grid(values: list, merges: list, today: date) -> Grid:
+def parse_grid(values: list, merges: list, today: date, notes: dict = None) -> Grid:
     """values - рядки листа; merges - об'єднання з Sheets API (0-based, end exclusive)."""
     days = {}
     for row in values:
@@ -188,7 +205,7 @@ def parse_grid(values: list, merges: list, today: date) -> Grid:
         slots.append(Slot(f"{int(m[1]):02}:{m[2]}", f"{int(m[3]):02}:{m[4]}", list(range(r, end))))
 
     cells = {(r, c): v for r, row in enumerate(values) for c, v in enumerate(row) if c in days}
-    return Grid(days, slots, cells, today)
+    return Grid(days, slots, cells, today, notes or {})
 
 
 # ---------- робота з Google API ----------
@@ -200,8 +217,6 @@ LOG_HEADER = ["Час", "tg_id", "Ім'я", "Дія"]
 class Store:
     def __init__(self, creds_path: str, sheet_id: str, grid_title: str = "NEW"):
         import gspread
-        from gspread.utils import rowcol_to_a1
-        self._a1 = rowcol_to_a1
         self.sh = gspread.service_account(filename=creds_path).open_by_key(sheet_id)
         self.ws = self.sh.worksheet(grid_title)
         self.members_ws = self._tab("Учасники", MEMBERS_HEADER)
@@ -219,15 +234,25 @@ class Store:
 
     def grid(self, today: date) -> Grid:
         values = self.ws.get_all_values()
-        meta = self.sh.fetch_sheet_metadata(params={"fields": "sheets(properties.sheetId,merges)"})
+        meta = self.sh.fetch_sheet_metadata(params={
+            "fields": "sheets(properties.sheetId,merges,data.rowData.values.note)",
+            "ranges": f"'{self.ws.title}'"})
         sheet = next(s for s in meta["sheets"] if s["properties"]["sheetId"] == self.ws.id)
-        return parse_grid(values, sheet.get("merges", []), today)
+        rows = (sheet.get("data") or [{}])[0].get("rowData", [])
+        notes = {(r, c): v["note"] for r, row in enumerate(rows)
+                 for c, v in enumerate(row.get("values", [])) if v.get("note")}
+        return parse_grid(values, sheet.get("merges", []), today, notes)
 
     def write(self, changes: list):
-        """changes: [(row, col, text)] 0-based. RAW - щоб «05.12» не стало датою."""
+        """changes: [(row, col, text[, note])] 0-based. Текст - як рядок (щоб «05.12» не стало датою),
+        примітка клітинки перезаписується (без note - стирається)."""
         if changes:
-            self.ws.batch_update([{"range": self._a1(r + 1, c + 1), "values": [[t]]} for r, c, t in changes],
-                                 value_input_option="RAW")
+            self.sh.batch_update({"requests": [{"updateCells": {
+                "range": {"sheetId": self.ws.id, "startRowIndex": ch[0], "endRowIndex": ch[0] + 1,
+                          "startColumnIndex": ch[1], "endColumnIndex": ch[1] + 1},
+                "rows": [{"values": [{"userEnteredValue": {"stringValue": ch[2]},
+                                      "note": ch[3] if len(ch) > 3 else ""}]}],
+                "fields": "userEnteredValue,note"}} for ch in changes]})
 
     # --- учасники ---
     def member(self, tg_id: int):

@@ -9,6 +9,10 @@ Interface language: Ukrainian.
 - Registration via `/start`, only for members of the group (`getChatMember`).
 - Schedule as an image for the next 7 days, with a list of hours that still need people.
 - Sign-up for a weekly shift or for a single date. Cancel with a confirmation step. Change your name: the bot updates all of your cells.
+- Replacements: "can't come" posts a request to the group topic with a "Можу замінити" button and DMs members with notifications on; the first volunteer is written into the sheet.
+- Group posts: weekly schedule image, a morning "today" post when hours are short of people (with "I can" buttons), a polite auto-reply in the replacements topic.
+- Reminders the day before, with a "can't come" button.
+- Coordinator menu for group admins: post now, replace on behalf of a member, cleanup.
 - Nightly cleanup: one-time entries with past dates are erased, past replacements are reverted.
 - Every change is logged to the `Журнал` tab.
 
@@ -20,7 +24,8 @@ The grid sheet (default `NEW`) has a header row with weekday names (UA/RU). Colu
 |---|---|
 | `Шевченко Тарас` | every week |
 | `Шевченко Тарас 12.12` | once, on that date |
-| `Шевченко Тарас (12.12 заміна: Іваненко Іван)` | every week, but on 12.12 replaced |
+| `Іваненко Іван 12.12` + cell note `замість: Шевченко Тарас` | weekly entry of Шевченко Тарас, replaced on 12.12 by Іваненко Іван; after that date the bot restores the cell |
+| `Шевченко Тарас (12.12 → Іваненко Іван)` | the same, typed by hand (also understood) |
 
 The bot creates the service tabs `Учасники` and `Журнал` itself.
 
@@ -35,7 +40,7 @@ python test_sheet.py   # parser checks, no network
 
 The Google service account needs the Sheets API and editor access to the sheet. The bot must be an admin of the group.
 
-One codebase serves several groups: run one process per group, each with its own `.env` (`python bot.py /path/to/group.env`).
+One codebase serves several groups: run one process per group, each with its own `.env` (`python bot.py /path/to/group.env`). On a server use the systemd template `deploy/stand-bot@.service`: put the config in `/etc/stand-bot/<name>.env` and run `systemctl enable --now stand-bot@<name>`.
 
 ## License
 

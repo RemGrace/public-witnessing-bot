@@ -27,6 +27,13 @@ def grid() -> Grid:
     return parse_grid(VALUES, MERGES, TODAY)
 
 
+def grid_with_note() -> Grid:
+    """Заміна у новому форматі: у клітинці той, хто стоїть, постійний - у примітці."""
+    v = [list(r) for r in VALUES]
+    v[2][1] = "Мороз Віктор 07.12"
+    return parse_grid(v, MERGES, TODAY, {(2, 1): "замість: Коваленко Ірина"})
+
+
 def test_layout():
     g = grid()
     assert g.days == {1: 0, 2: 1, 3: 2, 4: 3, 5: 4, 6: 5, 7: 6}
@@ -63,8 +70,22 @@ def test_person_cleanup_rename():
     assert sorted(g.cleanup_changes()) == [(10, 2, "")]                # 01.12 минуло
     g.today = date(2026, 12, 11)
     assert sorted(g.cleanup_changes()) == [(4, 6, ""), (6, 4, "Савчук Дмитро"), (10, 2, "")]
+    # старий текстовий формат при перейменуванні переходить у новий (з приміткою)
     assert grid().rename_changes("Віктор Мороз", "Мороз Віталій") == [
-        (6, 4, "Савчук Дмитро (10.12 → Мороз Віталій)")]
+        (6, 4, "Мороз Віталій 10.12", "замість: Савчук Дмитро")]
+
+
+def test_note_replacement():
+    g = grid_with_note()
+    e = g.entry_at(2, 1)
+    assert (e.kind, e.name, e.sub, e.date) == ("replaced", "Коваленко Ірина", "Мороз Віктор", date(2026, 12, 7))
+    assert g.people_on(date(2026, 12, 7), g.slots[0]) == ["Мороз Віктор", "Мельник Анна"]
+    assert g.people_on(date(2026, 12, 14), g.slots[0]) == ["Коваленко Ірина", "Мельник Анна"]
+    assert [x.name for x in g.of_person("Мороз Віктор")] == ["Коваленко Ірина", "Савчук Дмитро"]
+    g.today = date(2026, 12, 8)
+    assert (2, 1, "Коваленко Ірина") in g.cleanup_changes()          # повернути постійного, примітку стерти
+    # примітка без дати в клітинці - звичайний щотижневий запис
+    assert parse_grid(VALUES, MERGES, TODAY, {(3, 1): "замість: Хтось"}).entry_at(3, 1).kind == "weekly"
 
 
 
@@ -72,8 +93,8 @@ def test_with_sub():
     g = grid()
     weekly = g.entry_at(2, 1)        # Коваленко Ірина, пн 14:00
     once = g.entry_at(4, 6)          # Петренко Олег 05.12
-    assert with_sub(weekly, date(2026, 12, 7), "Мороз Віктор") == "Коваленко Ірина (07.12 → Мороз Віктор)"
-    assert with_sub(once, date(2026, 12, 5), "Мороз Віктор") == "Мороз Віктор 05.12"
+    assert with_sub(weekly, date(2026, 12, 7), "Мороз Віктор") == (2, 1, "Мороз Віктор 07.12", "замість: Коваленко Ірина")
+    assert with_sub(once, date(2026, 12, 5), "Мороз Віктор") == (4, 6, "Мороз Віктор 05.12")
 
 
 if __name__ == "__main__":
