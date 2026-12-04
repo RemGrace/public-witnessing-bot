@@ -610,8 +610,12 @@ async def post_init(app):
     for code in TEXTS:
         with lang(code):
             await app.bot.set_my_commands([BotCommand("start", T.CMD_START)], language_code=code)
-    with lang(GROUP_LANG):
+            await app.bot.set_my_description(T.DESCRIPTION, language_code=code)
+            await app.bot.set_my_short_description(T.ABOUT, language_code=code)
+    with lang(GROUP_LANG):   # для решти мов
         await app.bot.set_my_commands([BotCommand("start", T.CMD_START)])
+        await app.bot.set_my_description(T.DESCRIPTION)
+        await app.bot.set_my_short_description(T.ABOUT)
 
 
 def hhmm(s):
