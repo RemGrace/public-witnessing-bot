@@ -254,7 +254,11 @@ async def ask_day(update, ctx, m):
 
 async def show_mine(update, ctx, m):
     grid = store.grid(today())
-    mine = sorted(grid.of_person(m["name"]), key=lambda e: (
+    # минулі разові записи ще до нічного очищення не показуємо
+    def past(e):   # разовий запис чи моя заміна вже минули (постійний запис, де минула заміна, лишається)
+        return e.date and ended(e.date, e.slot) and (e.kind == "once" or not same_person(e.name, m["name"]))
+    live = [e for e in grid.of_person(m["name"]) if not past(e)]
+    mine = sorted(live, key=lambda e: (
         e.date if e.kind == "once" or not same_person(e.name, m["name"]) else next_dates(e.weekday, e.slot, 1)[0],
         e.slot.start))
     if not mine:
