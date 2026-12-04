@@ -8,6 +8,8 @@
                                            повертається до «Прізвище Ім'я»
   "Прізвище Ім'я (12.12 → Інший Ім'я)"   - те саме, написане вручну (теж читається)
 """
+
+from __future__ import annotations
 import os
 import re
 from dataclasses import dataclass, field, replace
