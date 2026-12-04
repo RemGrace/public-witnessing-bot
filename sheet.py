@@ -210,7 +210,7 @@ def parse_grid(values: list, merges: list, today: date, notes: dict = None) -> G
 
 # ---------- робота з Google API ----------
 
-MEMBERS_HEADER = ["tg_id", "username", "Ім'я", "Сповіщення", "Зареєстровано"]
+MEMBERS_HEADER = ["tg_id", "username", "Ім'я", "Сповіщення", "Зареєстровано", "Мова"]
 LOG_HEADER = ["Час", "tg_id", "Ім'я", "Дія"]
 
 
@@ -228,7 +228,9 @@ class Store:
             ws = self.sh.worksheet(title)
         except gspread.WorksheetNotFound:
             ws = self.sh.add_worksheet(title, rows=1000, cols=len(header))
-        if not ws.acell("A1").value:
+        if ws.col_count < len(header):
+            ws.add_cols(len(header) - ws.col_count)
+        if ws.row_values(1) != header:   # службова вкладка бота: заголовок завжди актуальний
             ws.update([header], "A1")
         return ws
 
@@ -258,14 +260,15 @@ class Store:
     def member(self, tg_id: int):
         for i, row in enumerate(self.members_ws.get_all_values()[1:], start=2):
             if row and row[0] == str(tg_id):
-                row += [""] * (5 - len(row))
-                return {"row": i, "tg_id": tg_id, "username": row[1], "name": row[2], "notify": row[3] != "ні"}
+                row += [""] * (6 - len(row))
+                return {"row": i, "tg_id": tg_id, "username": row[1], "name": row[2], "notify": row[3] != "ні",
+                        "lang": row[5]}
         return None
 
     def members(self) -> list:
         rows = self.members_ws.get_all_values()[1:]
-        return [{"tg_id": int(r[0]), "name": r[2], "notify": (r + [""] * 5)[3] != "ні"}
-                for r in rows if r and r[0].lstrip("-").isdigit()]
+        return [{"tg_id": int(r[0]), "name": r[2], "notify": r[3] != "ні", "lang": r[5]}
+                for r in (r + [""] * (6 - len(r)) for r in rows) if r[0].lstrip("-").isdigit()]
 
     def find_member(self, name: str):
         return next((m for m in self.members() if same_person(m["name"], name)), None)
@@ -275,12 +278,17 @@ class Store:
         if m:
             self.members_ws.update([["так" if on else "ні"]], f"D{m['row']}")
 
-    def save_member(self, tg_id: int, username: str, name: str):
+    def set_lang(self, tg_id: int, code: str):
+        m = self.member(tg_id)
+        if m:
+            self.members_ws.update([[code]], f"F{m['row']}")
+
+    def save_member(self, tg_id: int, username: str, name: str, lang: str = "uk"):
         m = self.member(tg_id)
         if m:
             self.members_ws.update([[username or "", name]], f"B{m['row']}")
         else:
-            self.members_ws.append_row([str(tg_id), username or "", name, "так", _now()],
+            self.members_ws.append_row([str(tg_id), username or "", name, "так", _now(), lang],
                                        value_input_option="RAW")
 
     def log(self, tg_id, name, action):

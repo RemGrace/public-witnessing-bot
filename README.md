@@ -2,7 +2,7 @@
 
 Telegram bot for signing up to public witnessing (literature cart / stand) shifts. The schedule lives in a Google Sheet, which stays the single source of truth: the bot reads it before every action, so manual edits made by coordinators are picked up automatically.
 
-Interface language: Ukrainian.
+Interface languages: Ukrainian and Russian. Each member picks a language in settings (the default follows their Telegram language); group posts use `GROUP_LANG`. All texts live in `texts.py`.
 
 ## What it does
 

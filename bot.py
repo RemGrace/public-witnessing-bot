@@ -21,13 +21,13 @@ def load_env(path):
 load_env(sys.argv[1] if len(sys.argv) > 1 else ".env")
 
 from telegram import (BotCommand, InlineKeyboardButton as Btn, InlineKeyboardMarkup as Kb,  # noqa: E402
-                      ReplyKeyboardMarkup, ReplyKeyboardRemove, Update)
+                      ReplyKeyboardMarkup, Update)
 from telegram.constants import ParseMode  # noqa: E402
 from telegram.error import TelegramError  # noqa: E402
 from telegram.ext import (Application, CallbackQueryHandler, CommandHandler, ContextTypes,  # noqa: E402
                           Defaults, MessageHandler, filters)
 
-import texts as T  # noqa: E402
+from texts import LANG, TEXTS, T, both, lang  # noqa: E402
 from render import render  # noqa: E402
 from sheet import TZ, Entry, Store, name_key, same_person, today, with_sub  # noqa: E402
 
@@ -40,6 +40,7 @@ SCHEDULE_POST = os.environ.get("SCHEDULE_POST", "")      # "mon,thu 18:00"; по
 TODAY_POST = os.environ.get("TODAY_POST", "")            # "09:00"
 REMIND_TIME = os.environ.get("REMIND_TIME", "")          # "19:00"
 AUTO_REPLY = os.environ.get("AUTO_REPLY", "1") == "1"
+GROUP_LANG = os.environ.get("GROUP_LANG", "uk")              # мова повідомлень у групі: uk | ru
 SHEET_URL = f"https://docs.google.com/spreadsheets/d/{os.environ['SHEET_ID']}/edit"
 NAME_RE = re.compile(r"[^\W\d_]+(?:[ '\-ʼ’][^\W\d_]+){1,3}")
 ASK_RE = re.compile(r"замін|замен|напарник|хто може|кто может|хто зможе|кто сможет", re.I)
@@ -66,6 +67,23 @@ async def is_member(bot, uid):
 
 async def is_admin(bot, uid):
     return await chat_status(bot, uid) in ("administrator", "creator")
+
+
+def set_lang(user, m=None, ctx=None):
+    """Мова людини: з таблиці, інакше обрана до реєстрації, інакше мова Telegram."""
+    code = (m or {}).get("lang") or (ctx.user_data.get("lang") if ctx else None) \
+        or ("ru" if (user.language_code or "").startswith("ru") else "uk")
+    LANG.set(code if code in TEXTS else "uk")
+
+
+def mlang(mem) -> str:
+    """Мова учасника для повідомлень, які надсилає не він сам (нагадування, заміни)."""
+    return (mem or {}).get("lang") or GROUP_LANG
+
+
+def lang_kb():
+    other = "ru" if LANG.get() == "uk" else "uk"
+    return Kb([[Btn(T.BTN_LANG, callback_data=f"lang:{other}")]])
 
 
 def menu(admin=False):
@@ -115,13 +133,6 @@ def bot_link(ctx, start):
     return f"https://t.me/{ctx.bot.username}?start={start}"
 
 
-async def registered(update: Update):
-    m = store.member(update.effective_user.id)
-    if not m:
-        await update.effective_chat.send_message(T.NEED_START)
-    return m
-
-
 async def dm(bot, chat_id, text, kb=None):
     try:
         return await bot.send_message(chat_id, text, reply_markup=kb)
@@ -139,12 +150,13 @@ async def to_group(bot, topic, text, kb=None, photo=None):
 
 async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     u = update.effective_user
+    m = store.member(u.id)
+    set_lang(u, m, ctx)
     if not await is_member(ctx.bot, u.id):
         return await update.message.reply_text(T.NOT_MEMBER)
-    m = store.member(u.id)
     if not m:
         ctx.user_data["await_name"] = True
-        return await update.message.reply_text(T.ASK_NAME, reply_markup=ReplyKeyboardRemove())
+        return await update.message.reply_text(T.ASK_NAME, reply_markup=lang_kb())
     admin = await is_admin(ctx.bot, u.id)
     await update.message.reply_text(T.WELCOME_BACK.format(name=m["name"]), reply_markup=menu(admin))
     if ctx.args and ctx.args[0] == "signup":
@@ -155,12 +167,16 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     text = update.message.text.strip()
-    actions = {T.BTN_SCHEDULE: show_schedule, T.BTN_SIGNUP: ask_day, T.BTN_MINE: show_mine,
-               T.BTN_SETTINGS: show_settings, T.BTN_RENAME: ask_rename, T.BTN_ADMIN: show_admin}
+    m = store.member(update.effective_user.id)
+    set_lang(update.effective_user, m, ctx)
+    actions = {t: fn for key, fn in (("BTN_SCHEDULE", show_schedule), ("BTN_SIGNUP", ask_day),
+                                     ("BTN_MINE", show_mine), ("BTN_SETTINGS", show_settings),
+                                     ("BTN_RENAME", ask_rename), ("BTN_ADMIN", show_admin)) for t in both(key)}
     if text in actions:
         ctx.user_data.pop("await_name", None)
-        if m := await registered(update):
-            await actions[text](update, ctx, m)
+        if not m:
+            return await update.message.reply_text(T.NEED_START)
+        await actions[text](update, ctx, m)
     elif ctx.user_data.get("await_name"):
         await set_name(update, ctx, " ".join(text.split()))
     else:
@@ -175,7 +191,7 @@ async def set_name(update: Update, ctx, name):
     u = update.effective_user
     old = store.member(u.id)
     grid = store.grid(today())
-    store.save_member(u.id, u.username, name)
+    store.save_member(u.id, u.username, name, LANG.get())
     kb = menu(await is_admin(ctx.bot, u.id))
     if old:
         changes = grid.rename_changes(old["name"], name)
@@ -194,10 +210,11 @@ async def ask_rename(update, ctx, m):
 
 
 async def show_settings(update, ctx, m):
-    text = T.SETTINGS.format(name=m["name"], notify=T.NOTIFY_ON if m["notify"] else T.NOTIFY_OFF)
+    text = T.SETTINGS.format(name=m["name"], notify=T.NOTIFY_ON if m["notify"] else T.NOTIFY_OFF, lang=T.LANG_NAME)
     kb = Kb([[Btn(T.BTN_RENAME, callback_data="set:rename")],
              [Btn(T.BTN_NOTIFY_OFF if m["notify"] else T.BTN_NOTIFY_ON,
-                  callback_data=f"set:notify:{0 if m['notify'] else 1}")]])
+                  callback_data=f"set:notify:{0 if m['notify'] else 1}")],
+             [Btn(T.BTN_LANG, callback_data="set:lang")]])
     if update.callback_query:
         return await update.callback_query.edit_message_text(text, reply_markup=kb)
     await update.effective_chat.send_message(text, reply_markup=kb)
@@ -257,16 +274,21 @@ async def post_replacement(ctx, e: Entry, d, requester_id) -> bool:
     key = (e.row, e.col, d)
     if key in posted:
         return False
-    args = dict(day=T.DAYS_FULL[e.weekday], date=ddmm(d), slot=e.slot.label, name=e.name)
-    gm = await to_group(ctx.bot, TOPIC_REPLACE, T.REPLACE_REQUEST.format(**args))
-    kb = Kb([[Btn(T.BTN_CAN_REPLACE,
-                  callback_data=f"r:{e.row}:{e.col}:{d:%Y%m%d}:{crc(e.name)}:{gm.message_id}:{requester_id}")]])
-    await gm.edit_reply_markup(kb)
+    def request():   # текст і кнопка мовою поточного контексту
+        text = T.REPLACE_REQUEST.format(day=T.DAYS_FULL[e.weekday], date=ddmm(d), slot=e.slot.label, name=e.name)
+        data = f"r:{e.row}:{e.col}:{d:%Y%m%d}:{crc(e.name)}:{gm.message_id if gm else 0}:{requester_id}"
+        return text, Kb([[Btn(T.BTN_CAN_REPLACE, callback_data=data)]])
+
+    gm = None
+    with lang(GROUP_LANG):
+        gm = await to_group(ctx.bot, TOPIC_REPLACE, request()[0])
+        await gm.edit_reply_markup(request()[1])
     posted.add(key)
     busy = store.grid(today()).people_on(d, e.slot)
     for mem in store.members():
         if mem["notify"] and mem["tg_id"] != requester_id and not any(same_person(mem["name"], p) for p in busy + [e.name]):
-            await dm(ctx.bot, mem["tg_id"], T.REPLACE_REQUEST.format(**args), kb)
+            with lang(mlang(mem)):
+                await dm(ctx.bot, mem["tg_id"], *request())
             await asyncio.sleep(0.05)   # ліміт Telegram ~30 повідомлень/с
     return True
 
@@ -275,6 +297,7 @@ async def can_replace(update: Update, ctx, a):
     q = update.callback_query
     row, col, ds, c, gmid, req = int(a[0]), int(a[1]), a[2], int(a[3]), int(a[4]), int(a[5])
     m = store.member(q.from_user.id)
+    set_lang(q.from_user, m, ctx)
     if not m:
         return await q.answer(T.NOT_REGISTERED_ALERT.format(bot=ctx.bot.username), show_alert=True)
     grid = store.grid(today())
@@ -287,19 +310,23 @@ async def can_replace(update: Update, ctx, a):
         return await q.answer(T.ALREADY, show_alert=True)
     store.write([with_sub(e, d, m["name"])])
     store.log(m["tg_id"], m["name"], f"заміна за {e.name}: {ddmm(d)} {e.slot.label}")
-    args = dict(day=T.DAYS_FULL[e.weekday], date=ddmm(d), slot=e.slot.label, name=e.name, sub=m["name"])
+    def args():
+        return dict(day=T.DAYS_FULL[e.weekday], date=ddmm(d), slot=e.slot.label, name=e.name, sub=m["name"])
     await q.answer("✅")
     try:
-        await ctx.bot.edit_message_text(T.REPLACE_DONE_GROUP.format(**args), chat_id=GROUP_ID, message_id=gmid)
+        with lang(GROUP_LANG):
+            await ctx.bot.edit_message_text(T.REPLACE_DONE_GROUP.format(**args()), chat_id=GROUP_ID, message_id=gmid)
     except TelegramError:
         pass
     if q.message and q.message.chat.type == "private":
-        await q.edit_message_text(T.REPLACE_DONE_SUB.format(**args))
+        await q.edit_message_text(T.REPLACE_DONE_SUB.format(**args()))
     else:
-        await dm(ctx.bot, m["tg_id"], T.REPLACE_DONE_SUB.format(**args))
-    owner = store.find_member(e.name)
-    for uid in {req, owner["tg_id"] if owner else req} - {m["tg_id"]}:
-        await dm(ctx.bot, uid, T.REPLACE_DONE_REQUESTER.format(**args))
+        await dm(ctx.bot, m["tg_id"], T.REPLACE_DONE_SUB.format(**args()))
+    members = {x["tg_id"]: x for x in store.members()}
+    owner = next((x for x in members.values() if same_person(x["name"], e.name)), None)
+    for uid in {req, owner["tg_id"] if owner else req} - {m["tg_id"], 0}:
+        with lang(mlang(members.get(uid))):
+            await dm(ctx.bot, uid, T.REPLACE_DONE_REQUESTER.format(**args()))
 
 
 # ---------- «сьогодні» ----------
@@ -329,14 +356,16 @@ async def post_today(ctx, force=False):
     grid = store.grid(d)
     if d.weekday() not in grid.days.values():
         return None
-    text, kb, needed = today_message(grid, d)
-    if text and (needed or force):
-        return await to_group(ctx.bot, TOPIC_TODAY, text, kb)
+    with lang(GROUP_LANG):
+        text, kb, needed = today_message(grid, d)
+        if text and (needed or force):
+            return await to_group(ctx.bot, TOPIC_TODAY, text, kb)
 
 
 async def today_signup(update: Update, ctx, a):
     q = update.callback_query
     m = store.member(q.from_user.id)
+    set_lang(q.from_user, m, ctx)
     if not m:
         return await q.answer(T.NOT_REGISTERED_ALERT.format(bot=ctx.bot.username), show_alert=True)
     d = datetime.strptime(a[0], "%Y%m%d").date()
@@ -352,8 +381,9 @@ async def today_signup(update: Update, ctx, a):
     store.write([(*free[0], f"{m['name']} {ddmm(d)}")])
     store.log(m["tg_id"], m["name"], f"запис на сьогодні: {s.label}")
     await q.answer(T.TODAY_DONE.format(slot=s.label), show_alert=True)
-    text, kb, _ = today_message(store.grid(d), d)
-    await q.edit_message_text(text, reply_markup=kb)
+    with lang(GROUP_LANG):
+        text, kb, _ = today_message(store.grid(d), d)
+        await q.edit_message_text(text, reply_markup=kb)
 
 
 # ---------- кнопки під повідомленнями ----------
@@ -361,14 +391,21 @@ async def today_signup(update: Update, ctx, a):
 async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     kind, *a = q.data.split(":")
+    set_lang(q.from_user, None, ctx)
+    if kind == "lang":   # вибір мови ще до реєстрації
+        ctx.user_data["lang"] = a[0]
+        set_lang(q.from_user, store.member(q.from_user.id), ctx)
+        await q.answer()
+        return await q.edit_message_text(T.ASK_NAME, reply_markup=lang_kb())
     if kind == "r":
         return await can_replace(update, ctx, a)
     if kind == "t":
         return await today_signup(update, ctx, a)
     await q.answer()
-    m = await registered(update)
+    m = store.member(q.from_user.id)
+    set_lang(q.from_user, m, ctx)
     if not m:
-        return
+        return await update.effective_chat.send_message(T.NEED_START)
     name, uid = m["name"], m["tg_id"]
     grid = store.grid(today())
 
@@ -379,7 +416,7 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     if kind == "d":
         w = int(a[0])
-        rows = [[Btn(f"{s.label} · вільно {len(grid.free_cells(w, s))}", callback_data=f"s:{w}:{s.key}")]
+        rows = [[Btn(T.SLOT_FREE.format(slot=s.label, n=len(grid.free_cells(w, s))), callback_data=f"s:{w}:{s.key}")]
                 for s in grid.slots]
         rows.append([Btn(T.BTN_BACK, callback_data="days")])
         return await q.edit_message_text(T.PICK_SLOT.format(day=T.DAYS_FULL[w]), reply_markup=Kb(rows))
@@ -388,7 +425,7 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         w, s = int(a[0]), grid.slot_by_key(a[1])
         weekly = [e.name for e in grid.entries(w, s) if e.kind != "once"]
         opts = [[Btn(T.BTN_WEEKLY, callback_data=f"p:{w}:{s.key}")]]
-        opts += [[Btn(f"1️⃣ Разово {ddmm(d)}", callback_data=f"o:{w}:{s.key}:{d:%Y%m%d}")]
+        opts += [[Btn(T.BTN_ONCE.format(date=ddmm(d)), callback_data=f"o:{w}:{s.key}:{d:%Y%m%d}")]
                  for d in next_dates(w, s)]
         opts.append([Btn(T.BTN_BACK, callback_data=f"d:{w}")])
         text = T.PICK_TYPE.format(day=T.DAYS_FULL[w], slot=s.label, people=", ".join(weekly) or T.NOBODY)
@@ -450,6 +487,12 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if kind == "set":
         if a[0] == "rename":
             return await ask_rename(update, ctx, m)
+        if a[0] == "lang":
+            code = "ru" if LANG.get() == "uk" else "uk"
+            store.set_lang(uid, code)
+            LANG.set(code)
+            await show_settings(update, ctx, store.member(uid))
+            return await q.message.reply_text(T.LANG_CHANGED, reply_markup=menu(await is_admin(ctx.bot, uid)))
         store.set_notify(uid, a[1] == "1")
         return await show_settings(update, ctx, store.member(uid))
 
@@ -486,15 +529,17 @@ async def on_group_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if clock.time() - seen.get(msg.from_user.id, 0) < 6 * 3600:
         return
     seen[msg.from_user.id] = clock.time()
-    await msg.reply_text(T.AUTO_REPLY, reply_markup=Kb([[Btn(T.BTN_OPEN_BOT, url=bot_link(ctx, "mine"))]]))
+    with lang(GROUP_LANG):
+        await msg.reply_text(T.AUTO_REPLY, reply_markup=Kb([[Btn(T.BTN_OPEN_BOT, url=bot_link(ctx, "mine"))]]))
 
 
 async def post_schedule(ctx):
     t = today()
     grid = store.grid(t)
-    kb = Kb([[Btn(T.BTN_SIGNUP, url=bot_link(ctx, "signup"))]])
-    await to_group(ctx.bot, TOPIC_SCHEDULE, schedule_caption(grid, t, T.GROUP_SCHEDULE_HINT), kb,
-                   photo=render(grid, t, MIN_PEOPLE))
+    with lang(GROUP_LANG):
+        kb = Kb([[Btn(T.BTN_SIGNUP, url=bot_link(ctx, "signup"))]])
+        await to_group(ctx.bot, TOPIC_SCHEDULE, schedule_caption(grid, t, T.GROUP_SCHEDULE_HINT), kb,
+                       photo=render(grid, t, MIN_PEOPLE))
 
 
 async def remind_job(ctx):
@@ -506,10 +551,11 @@ async def remind_job(ctx):
             person = e.person_on(d)
             m = next((m for m in members if person and same_person(m["name"], person)), None)
             if m:
-                kb = Kb([[Btn(T.BTN_CANT_COME, callback_data=f"q:{e.row}:{e.col}:{d:%Y%m%d}")]]) \
-                    if person == e.name else None
-                await dm(ctx.bot, m["tg_id"], T.REMINDER.format(day=T.DAYS_FULL[d.weekday()], date=ddmm(d),
-                                                                slot=s.label), kb)
+                with lang(mlang(m)):
+                    kb = Kb([[Btn(T.BTN_CANT_COME, callback_data=f"q:{e.row}:{e.col}:{d:%Y%m%d}")]]) \
+                        if person == e.name else None
+                    await dm(ctx.bot, m["tg_id"], T.REMINDER.format(day=T.DAYS_FULL[d.weekday()], date=ddmm(d),
+                                                                    slot=s.label), kb)
 
 
 # ---------- очищення ----------
@@ -541,7 +587,11 @@ async def on_error(update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 async def post_init(app):
-    await app.bot.set_my_commands([BotCommand("start", "Головне меню")])
+    for code in TEXTS:
+        with lang(code):
+            await app.bot.set_my_commands([BotCommand("start", T.CMD_START)], language_code=code)
+    with lang(GROUP_LANG):
+        await app.bot.set_my_commands([BotCommand("start", T.CMD_START)])
 
 
 def hhmm(s):

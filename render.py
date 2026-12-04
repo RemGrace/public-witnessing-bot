@@ -5,8 +5,8 @@ from datetime import date, timedelta
 from PIL import Image, ImageDraw, ImageFont
 
 from sheet import Grid
+from texts import T
 
-DAYS = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Нд"]
 FONTS = ["/usr/share/fonts/truetype/dejavu/DejaVuSans{}.ttf", "C:/Windows/Fonts/arial{}.ttf"]
 BG, INK, GREY, LINE = "#ffffff", "#1f2937", "#6b7280", "#d1d5db"
 OK, LOW, EMPTY = "#dcfce7", "#fef3c7", "#fee2e2"
@@ -40,12 +40,12 @@ def render(grid: Grid, start: date, min_people: int = 2, days: int = 7) -> bytes
     d = ImageDraw.Draw(img)
     dates = [start + timedelta(i) for i in range(days)]
 
-    d.text((14, 16), f"Розклад стенду · {dates[0]:%d.%m}–{dates[-1]:%d.%m}", font=_font(24, True), fill=INK)
+    d.text((14, 16), f"{T.IMG_TITLE} · {dates[0]:%d.%m}–{dates[-1]:%d.%m}", font=_font(24, True), fill=INK)
     for j, slot in enumerate(grid.slots):
         d.text((day_w + j * col_w + 12, title_h + 10), slot.label, font=fb, fill=INK)
     for i, day in enumerate(dates):
         y = title_h + head_h + i * row_h
-        d.text((12, y + 10), DAYS[day.weekday()], font=fb, fill=INK)
+        d.text((12, y + 10), T.DAYS[day.weekday()], font=fb, fill=INK)
         d.text((12, y + 36), f"{day:%d.%m}", font=fs, fill=GREY)
         for j, slot in enumerate(grid.slots):
             x = day_w + j * col_w
@@ -56,9 +56,9 @@ def render(grid: Grid, start: date, min_people: int = 2, days: int = 7) -> bytes
                 d.text((x + 10, y + 8 + k * line), _fit(d, p, f, col_w - 20), font=f, fill=INK)
             free = len(slot.rows) - len(people)
             if free > 0:
-                d.text((x + 10, y + 8 + len(people) * line), f"+ вільно: {free}", font=fs, fill=GREY)
+                d.text((x + 10, y + 8 + len(people) * line), T.IMG_FREE.format(n=free), font=fs, fill=GREY)
     y = h - 32
-    for k, (color, label) in enumerate([(OK, "достатньо людей"), (LOW, f"менше {min_people}"), (EMPTY, "нікого")]):
+    for k, (color, label) in enumerate(zip((OK, LOW, EMPTY), (x.format(min=min_people) for x in T.IMG_LEGEND))):
         x = 14 + k * 260
         d.rectangle([x, y, x + 18, y + 18], fill=color, outline=LINE)
         d.text((x + 26, y), label, font=fs, fill=GREY)
