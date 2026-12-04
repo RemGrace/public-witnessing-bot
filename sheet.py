@@ -245,6 +245,25 @@ class Store:
                  for c, v in enumerate(row.get("values", [])) if v.get("note")}
         return parse_grid(values, sheet.get("merges", []), today, notes)
 
+    def snapshot(self, grid: Grid) -> bytes:
+        """PNG сітки точнісінько як у Google-таблиці: експорт діапазону в PDF і растеризація."""
+        import io
+
+        import pymupdf
+        from gspread.utils import rowcol_to_a1
+        from PIL import Image, ImageChops, ImageOps
+        last = rowcol_to_a1(max(r for s in grid.slots for r in s.rows) + 1, max(grid.days) + 1)
+        url = (f"https://docs.google.com/spreadsheets/d/{self.sh.id}/export?format=pdf&gid={self.ws.id}"
+               f"&range=A1:{last}&portrait=false&fitw=true&gridlines=false&printtitle=false&sheetnames=false"
+               "&pagenum=UNDEFINED&printnotes=false&top_margin=0&bottom_margin=0&left_margin=0&right_margin=0")
+        pdf = self.sh.client.request("get", url).content
+        pix = pymupdf.open(stream=pdf, filetype="pdf")[0].get_pixmap(dpi=200)
+        img = Image.open(io.BytesIO(pix.tobytes("png"))).convert("RGB")
+        img = img.crop(ImageChops.difference(img, Image.new("RGB", img.size, "white")).getbbox())
+        buf = io.BytesIO()
+        ImageOps.expand(img, 16, "white").save(buf, "PNG")
+        return buf.getvalue()
+
     def write(self, changes: list):
         """changes: [(row, col, text[, note])] 0-based. Текст - як рядок (щоб «05.12» не стало датою),
         примітка клітинки перезаписується (без note - стирається)."""

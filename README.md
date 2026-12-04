@@ -7,7 +7,7 @@ Interface languages: Ukrainian and Russian. Each member picks a language in sett
 ## What it does
 
 - Registration via `/start`, only for members of the group (`getChatMember`).
-- Schedule as an image for the next 7 days, with a list of hours that still need people.
+- Schedule as an image: a snapshot of the sheet itself (PDF export of the grid range, rasterized with PyMuPDF), with a list of hours in the next 7 days that still need people. If the export fails, a drawn image is used.
 - Sign-up for a weekly shift or for a single date. Cancel with a confirmation step. Change your name: the bot updates all of your cells.
 - Replacements: "can't come" posts a request to the group topic with a "Можу замінити" button and DMs members with notifications on; the first volunteer is written into the sheet.
 - Group posts: weekly schedule image, a morning "today" post when hours are short of people (with "I can" buttons), a polite auto-reply in the replacements topic.

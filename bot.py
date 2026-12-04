@@ -220,6 +220,15 @@ async def show_settings(update, ctx, m):
     await update.effective_chat.send_message(text, reply_markup=kb)
 
 
+def schedule_image(grid, t) -> bytes:
+    """Знімок самої таблиці; якщо Google не віддав - намальована картинка."""
+    try:
+        return store.snapshot(grid)
+    except Exception:
+        log.exception("Знімок таблиці не вдався, малюємо самі")
+        return render(grid, t, MIN_PEOPLE)
+
+
 def schedule_caption(grid, t, hint=""):
     lines = []
     for i in range(7):
@@ -235,7 +244,7 @@ def schedule_caption(grid, t, hint=""):
 async def show_schedule(update, ctx, m):
     t = today()
     grid = store.grid(t)
-    await update.effective_chat.send_photo(render(grid, t, MIN_PEOPLE), caption=schedule_caption(grid, t),
+    await update.effective_chat.send_photo(schedule_image(grid, t), caption=schedule_caption(grid, t),
                                            reply_markup=Kb([[Btn(T.BTN_SIGNUP, callback_data="signup")]]))
 
 
@@ -539,7 +548,7 @@ async def post_schedule(ctx):
     with lang(GROUP_LANG):
         kb = Kb([[Btn(T.BTN_SIGNUP, url=bot_link(ctx, "signup"))]])
         await to_group(ctx.bot, TOPIC_SCHEDULE, schedule_caption(grid, t, T.GROUP_SCHEDULE_HINT), kb,
-                       photo=render(grid, t, MIN_PEOPLE))
+                       photo=schedule_image(grid, t))
 
 
 async def remind_job(ctx):
