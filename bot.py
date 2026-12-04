@@ -25,7 +25,7 @@ load_env(sys.argv[1] if len(sys.argv) > 1 else ".env")
 from telegram import (BotCommand, InlineKeyboardButton as Btn, InlineKeyboardMarkup as Kb,  # noqa: E402
                       ReplyKeyboardMarkup, Update)
 from telegram.constants import ParseMode  # noqa: E402
-from telegram.error import TelegramError  # noqa: E402
+from telegram.error import BadRequest, TelegramError  # noqa: E402
 from telegram.ext import (Application, CallbackQueryHandler, CommandHandler, ContextTypes,  # noqa: E402
                           Defaults, MessageHandler, filters)
 
@@ -509,7 +509,7 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             if owner:
                 with lang(mlang(owner)):
                     await dm(ctx.bot, owner["tg_id"], T.SUB_CANCELLED_OWNER.format(
-                        sub=name, day=T.DAYS_FULL[e.weekday], date=ddmm(e.date), slot=e.slot.label))
+                        day=T.DAYS_FULL[e.weekday], date=ddmm(e.date), slot=e.slot.label))
             return
         # якщо когось вже домовились замінити - заміна лишається разовим записом
         store.write([(e.row, e.col, f"{e.sub} {ddmm(e.date)}" if e.kind == "replaced" else "")])
@@ -639,6 +639,8 @@ async def today_job(ctx):
 
 
 async def on_error(update, ctx: ContextTypes.DEFAULT_TYPE):
+    if isinstance(ctx.error, BadRequest) and "not modified" in str(ctx.error):
+        return   # повторне натискання тієї ж кнопки - нічого не змінилось, не помилка
     log.exception("Помилка", exc_info=ctx.error)
     if isinstance(update, Update) and update.effective_chat and update.effective_chat.type == "private":
         await update.effective_chat.send_message(T.ERROR)
