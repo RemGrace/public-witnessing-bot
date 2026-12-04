@@ -1,5 +1,6 @@
 """Telegram-бот запису на стенд. Запуск: python bot.py [шлях до .env]"""
 import asyncio
+from contextlib import suppress
 import logging
 import os
 import re
@@ -308,6 +309,14 @@ async def post_replacement(ctx, e: Entry, d, requester_id) -> bool:
     return True
 
 
+async def mark_stale(bot, msg):
+    """Дописати до повідомлення із запитом, що він застарів, і прибрати кнопку."""
+    if not msg or not msg.text:
+        return
+    with lang(GROUP_LANG if msg.chat.id == GROUP_ID else LANG.get()), suppress(TelegramError):
+        await msg.edit_text(f"{msg.text_html}\n\n{T.REPLACE_STALE_MARK}", reply_markup=None)
+
+
 async def can_replace(update: Update, ctx, a):
     q = update.callback_query
     row, col, ds, c, gmid, req = int(a[0]), int(a[1]), a[2], int(a[3]), int(a[4]), int(a[5])
@@ -317,8 +326,18 @@ async def can_replace(update: Update, ctx, a):
         return await q.answer(T.NOT_REGISTERED_ALERT.format(bot=ctx.bot.username), show_alert=True)
     grid = store.grid(today())
     e, d = grid.entry_at(row, col), datetime.strptime(ds, "%Y%m%d").date()
-    if not e or crc(e.name) != c or e.person_on(d) != e.name:
-        return await q.answer(T.REPLACE_TAKEN, show_alert=True)
+    # та сама людина в клітинці: ім'я не змінилось або власник запиту просто перейменувався
+    same = e and (crc(e.name) == c or bool((rm := store.member(req)) and same_person(rm["name"], e.name)))
+    if not same or e.person_on(d) != e.name:
+        if same and e.kind == "replaced" and e.date == d:
+            return await q.answer(T.REPLACE_TAKEN, show_alert=True)
+        # запис перейменували, скасували чи змінили - запит застарів: прибираємо кнопку
+        await q.answer(T.REPLACE_STALE, show_alert=True)
+        await mark_stale(ctx.bot, q.message)
+        if gmid and not (q.message and q.message.chat.id == GROUP_ID and q.message.message_id == gmid):
+            with suppress(TelegramError):
+                await ctx.bot.edit_message_reply_markup(GROUP_ID, gmid, reply_markup=None)
+        return
     if same_person(e.name, m["name"]):
         return await q.answer(T.REPLACE_SELF, show_alert=True)
     if any(same_person(p, m["name"]) for p in grid.people_on(d, e.slot)):
