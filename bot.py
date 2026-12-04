@@ -1,8 +1,11 @@
 """Telegram-бот запису на стенд. Запуск: python bot.py [шлях до .env]"""
+import asyncio
 import logging
 import os
 import re
 import sys
+import time as clock
+import zlib
 from datetime import datetime, time, timedelta
 
 
@@ -26,13 +29,21 @@ from telegram.ext import (Application, CallbackQueryHandler, CommandHandler, Con
 
 import texts as T  # noqa: E402
 from render import render  # noqa: E402
-from sheet import TZ, Entry, Store, same_person, today  # noqa: E402
+from sheet import TZ, Entry, Store, name_key, same_person, today, with_sub  # noqa: E402
 
 GROUP_ID = int(os.environ["GROUP_ID"])
 MIN_PEOPLE = int(os.environ.get("MIN_PEOPLE", 2))
+TOPIC_REPLACE = int(os.environ.get("TOPIC_REPLACE") or 0) or None
+TOPIC_SCHEDULE = int(os.environ.get("TOPIC_SCHEDULE") or 0) or None
+TOPIC_TODAY = int(os.environ.get("TOPIC_TODAY") or 0) or TOPIC_REPLACE
+SCHEDULE_POST = os.environ.get("SCHEDULE_POST", "")      # "mon,thu 18:00"; порожньо - вимкнено
+TODAY_POST = os.environ.get("TODAY_POST", "")            # "09:00"
+REMIND_TIME = os.environ.get("REMIND_TIME", "")          # "19:00"
+AUTO_REPLY = os.environ.get("AUTO_REPLY", "1") == "1"
+SHEET_URL = f"https://docs.google.com/spreadsheets/d/{os.environ['SHEET_ID']}/edit"
 NAME_RE = re.compile(r"[^\W\d_]+(?:[ '\-ʼ’][^\W\d_]+){1,3}")
-MENU = ReplyKeyboardMarkup([[T.BTN_SCHEDULE, T.BTN_SIGNUP], [T.BTN_MINE, T.BTN_RENAME]],
-                           resize_keyboard=True, is_persistent=True)
+ASK_RE = re.compile(r"замін|замен|напарник|хто може|кто может|хто зможе|кто сможет", re.I)
+DOW = dict(sun=0, mon=1, tue=2, wed=3, thu=4, fri=5, sat=6)   # так рахує PTB: 0 = неділя
 
 log = logging.getLogger("bot")
 # ponytail: gspread синхронний і блокує цикл ~0.5 с на запит; asyncio.to_thread, якщо людей стане сотні одночасно
@@ -57,12 +68,34 @@ async def is_admin(bot, uid):
     return await chat_status(bot, uid) in ("administrator", "creator")
 
 
+def menu(admin=False):
+    rows = [[T.BTN_SCHEDULE, T.BTN_SIGNUP], [T.BTN_MINE, T.BTN_SETTINGS]]
+    return ReplyKeyboardMarkup(rows + ([[T.BTN_ADMIN]] if admin else []), resize_keyboard=True, is_persistent=True)
+
+
+def crc(name):
+    return zlib.crc32(" ".join(sorted(name_key(name))).encode()) % 100000
+
+
+def ddmm(d):
+    return f"{d:%d.%m}"
+
+
 def describe(e: Entry, me: str) -> str:
     args = dict(day=T.DAYS_FULL[e.weekday], slot=e.slot.label, name=e.name, sub=e.sub,
-                date=f"{e.date:%d.%m}" if e.date else "")
+                date=ddmm(e.date) if e.date else "")
     if e.kind == "replaced":
         return (T.ITEM_REPLACED if same_person(e.name, me) else T.ITEM_SUB).format(**args)
     return (T.ITEM_ONCE if e.kind == "once" else T.ITEM_WEEKLY).format(**args)
+
+
+def short(e: Entry) -> str:
+    return f"{T.DAYS[e.weekday]} {e.slot.start}" + (f" {ddmm(e.date)}" if e.kind == "once" else "")
+
+
+def ended(d, slot) -> bool:
+    now = datetime.now(TZ)
+    return d < now.date() or (d == now.date() and now.strftime("%H:%M") >= slot.end)
 
 
 def next_dates(weekday, slot, n=4):
@@ -73,9 +106,13 @@ def next_dates(weekday, slot, n=4):
     return [first + timedelta(7 * i) for i in range(n)]
 
 
-def days_kb(grid):
-    btns = [Btn(T.DAYS_FULL[w], callback_data=f"d:{w}") for w in sorted(grid.days.values())]
+def days_kb(grid, prefix="d"):
+    btns = [Btn(T.DAYS_FULL[w], callback_data=f"{prefix}:{w}") for w in sorted(grid.days.values())]
     return Kb([btns[i:i + 3] for i in range(0, len(btns), 3)])
+
+
+def bot_link(ctx, start):
+    return f"https://t.me/{ctx.bot.username}?start={start}"
 
 
 async def registered(update: Update):
@@ -85,6 +122,19 @@ async def registered(update: Update):
     return m
 
 
+async def dm(bot, chat_id, text, kb=None):
+    try:
+        return await bot.send_message(chat_id, text, reply_markup=kb)
+    except TelegramError as e:   # людина заблокувала бота або ще не писала йому
+        log.info("DM %s не доставлено: %s", chat_id, e)
+
+
+async def to_group(bot, topic, text, kb=None, photo=None):
+    if photo:
+        return await bot.send_photo(GROUP_ID, photo, caption=text, reply_markup=kb, message_thread_id=topic)
+    return await bot.send_message(GROUP_ID, text, reply_markup=kb, message_thread_id=topic)
+
+
 # ---------- команди та меню ----------
 
 async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -92,15 +142,21 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not await is_member(ctx.bot, u.id):
         return await update.message.reply_text(T.NOT_MEMBER)
     m = store.member(u.id)
-    if m:
-        return await update.message.reply_text(T.WELCOME_BACK.format(name=m["name"]), reply_markup=MENU)
-    ctx.user_data["await_name"] = True
-    await update.message.reply_text(T.ASK_NAME)
+    if not m:
+        ctx.user_data["await_name"] = True
+        return await update.message.reply_text(T.ASK_NAME)
+    admin = await is_admin(ctx.bot, u.id)
+    await update.message.reply_text(T.WELCOME_BACK.format(name=m["name"]), reply_markup=menu(admin))
+    if ctx.args and ctx.args[0] == "signup":
+        await ask_day(update, ctx, m)
+    elif ctx.args and ctx.args[0] == "mine":
+        await show_mine(update, ctx, m)
 
 
 async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     text = update.message.text.strip()
-    actions = {T.BTN_SCHEDULE: show_schedule, T.BTN_SIGNUP: ask_day, T.BTN_MINE: show_mine, T.BTN_RENAME: ask_rename}
+    actions = {T.BTN_SCHEDULE: show_schedule, T.BTN_SIGNUP: ask_day, T.BTN_MINE: show_mine,
+               T.BTN_SETTINGS: show_settings, T.BTN_RENAME: ask_rename, T.BTN_ADMIN: show_admin}
     if text in actions:
         ctx.user_data.pop("await_name", None)
         if m := await registered(update):
@@ -108,7 +164,7 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     elif ctx.user_data.get("await_name"):
         await set_name(update, ctx, " ".join(text.split()))
     else:
-        await update.message.reply_text(T.USE_MENU, reply_markup=MENU)
+        await update.message.reply_text(T.USE_MENU, reply_markup=menu(await is_admin(ctx.bot, update.effective_user.id)))
 
 
 async def set_name(update: Update, ctx, name):
@@ -120,33 +176,49 @@ async def set_name(update: Update, ctx, name):
     old = store.member(u.id)
     grid = store.grid(today())
     store.save_member(u.id, u.username, name)
+    kb = menu(await is_admin(ctx.bot, u.id))
     if old:
         changes = grid.rename_changes(old["name"], name)
         store.write(changes)
         store.log(u.id, name, f"зміна імені з «{old['name']}»")
-        return await update.message.reply_text(T.RENAMED.format(name=name, n=len(changes)), reply_markup=MENU)
+        return await update.message.reply_text(T.RENAMED.format(name=name, n=len(changes)), reply_markup=kb)
     store.log(u.id, name, "реєстрація")
     found = grid.of_person(name)
     extra = T.FOUND.format(items="\n".join("• " + describe(e, name) for e in found)) if found else ""
-    await update.message.reply_text(T.REGISTERED.format(name=name) + extra, reply_markup=MENU)
+    await update.message.reply_text(T.REGISTERED.format(name=name) + extra, reply_markup=kb)
 
 
 async def ask_rename(update, ctx, m):
     ctx.user_data["await_name"] = True
-    await update.message.reply_text(T.ASK_NEW_NAME.format(name=m["name"]))
+    await update.effective_chat.send_message(T.ASK_NEW_NAME.format(name=m["name"]))
+
+
+async def show_settings(update, ctx, m):
+    text = T.SETTINGS.format(name=m["name"], notify=T.NOTIFY_ON if m["notify"] else T.NOTIFY_OFF)
+    kb = Kb([[Btn(T.BTN_RENAME, callback_data="set:rename")],
+             [Btn(T.BTN_NOTIFY_OFF if m["notify"] else T.BTN_NOTIFY_ON,
+                  callback_data=f"set:notify:{0 if m['notify'] else 1}")]])
+    if update.callback_query:
+        return await update.callback_query.edit_message_text(text, reply_markup=kb)
+    await update.effective_chat.send_message(text, reply_markup=kb)
+
+
+def schedule_caption(grid, t, hint=""):
+    lines = []
+    for i in range(7):
+        d = t + timedelta(i)
+        low = [f"{s.start} ({n})" for s in grid.slots
+               if not ended(d, s) and (n := len(grid.people_on(d, s))) < MIN_PEOPLE]
+        if low and d.weekday() in grid.days.values():
+            lines.append(f"• {T.DAYS[d.weekday()]} {ddmm(d)}: " + ", ".join(low))
+    body = T.NEED_PEOPLE.format(items="\n".join(lines)) if lines else T.ALL_GOOD
+    return (T.SCHEDULE_CAPTION + body + hint)[:1024]
 
 
 async def show_schedule(update, ctx, m):
     t = today()
     grid = store.grid(t)
-    lines = []
-    for i in range(7):
-        d = t + timedelta(i)
-        low = [f"{s.start} ({n})" for s in grid.slots if (n := len(grid.people_on(d, s))) < MIN_PEOPLE]
-        if low:
-            lines.append(f"• {T.DAYS[d.weekday()]} {d:%d.%m}: " + ", ".join(low))
-    caption = T.SCHEDULE_CAPTION + (T.NEED_PEOPLE.format(items="\n".join(lines)) if lines else T.ALL_GOOD)
-    await update.effective_chat.send_photo(render(grid, t, MIN_PEOPLE), caption=caption[:1024],
+    await update.effective_chat.send_photo(render(grid, t, MIN_PEOPLE), caption=schedule_caption(grid, t),
                                            reply_markup=Kb([[Btn(T.BTN_SIGNUP, callback_data="signup")]]))
 
 
@@ -156,26 +228,142 @@ async def ask_day(update, ctx, m):
 
 async def show_mine(update, ctx, m):
     grid = store.grid(today())
-    mine = sorted(grid.of_person(m["name"]), key=lambda e: (e.weekday, e.slot.start))
+    mine = sorted(grid.of_person(m["name"]), key=lambda e: (
+        e.date if e.kind == "once" or not same_person(e.name, m["name"]) else next_dates(e.weekday, e.slot, 1)[0],
+        e.slot.start))
     if not mine:
         return await update.effective_chat.send_message(
             T.MINE_NONE, reply_markup=Kb([[Btn(T.BTN_SIGNUP, callback_data="signup")]]))
     items = "\n".join("• " + describe(e, m["name"]) for e in mine)
-    kb = [[Btn("❌ " + describe(e, m["name"]), callback_data=f"x:{e.row}:{e.col}")]
+    kb = [[Btn(T.BTN_REPLACE.format(short=short(e)), callback_data=f"w:{e.row}:{e.col}"),
+           Btn(T.BTN_CANCEL.format(short=short(e)), callback_data=f"x:{e.row}:{e.col}")]
           for e in mine if same_person(e.name, m["name"])]
     await update.effective_chat.send_message(T.MINE.format(items=items), reply_markup=Kb(kb))
+
+
+async def show_admin(update, ctx, m):
+    if not await is_admin(ctx.bot, m["tg_id"]):
+        return await update.effective_chat.send_message(T.USE_MENU)
+    kb = Kb([[Btn(T.BTN_POST_SCHEDULE, callback_data="ad:post"), Btn(T.BTN_POST_TODAY, callback_data="ad:today")],
+             [Btn(T.BTN_ADMIN_REPLACE, callback_data="ad:repl")],
+             [Btn(T.BTN_CLEANUP, callback_data="ad:cleanup"), Btn(T.BTN_SHEET, url=SHEET_URL)]])
+    await update.effective_chat.send_message(T.ADMIN, reply_markup=kb)
+
+
+# ---------- заміни ----------
+
+async def post_replacement(ctx, e: Entry, d, requester_id) -> bool:
+    posted = ctx.bot_data.setdefault("posted", set())
+    key = (e.row, e.col, d)
+    if key in posted:
+        return False
+    args = dict(day=T.DAYS_FULL[e.weekday], date=ddmm(d), slot=e.slot.label, name=e.name)
+    gm = await to_group(ctx.bot, TOPIC_REPLACE, T.REPLACE_REQUEST.format(**args))
+    kb = Kb([[Btn(T.BTN_CAN_REPLACE,
+                  callback_data=f"r:{e.row}:{e.col}:{d:%Y%m%d}:{crc(e.name)}:{gm.message_id}:{requester_id}")]])
+    await gm.edit_reply_markup(kb)
+    posted.add(key)
+    busy = store.grid(today()).people_on(d, e.slot)
+    for mem in store.members():
+        if mem["notify"] and mem["tg_id"] != requester_id and not any(same_person(mem["name"], p) for p in busy + [e.name]):
+            await dm(ctx.bot, mem["tg_id"], T.REPLACE_REQUEST.format(**args), kb)
+            await asyncio.sleep(0.05)   # ліміт Telegram ~30 повідомлень/с
+    return True
+
+
+async def can_replace(update: Update, ctx, a):
+    q = update.callback_query
+    row, col, ds, c, gmid, req = int(a[0]), int(a[1]), a[2], int(a[3]), int(a[4]), int(a[5])
+    m = store.member(q.from_user.id)
+    if not m:
+        return await q.answer(T.NOT_REGISTERED_ALERT.format(bot=ctx.bot.username), show_alert=True)
+    grid = store.grid(today())
+    e, d = grid.entry_at(row, col), datetime.strptime(ds, "%Y%m%d").date()
+    if not e or crc(e.name) != c or e.person_on(d) != e.name:
+        return await q.answer(T.REPLACE_TAKEN, show_alert=True)
+    if same_person(e.name, m["name"]):
+        return await q.answer(T.REPLACE_SELF, show_alert=True)
+    if any(same_person(p, m["name"]) for p in grid.people_on(d, e.slot)):
+        return await q.answer(T.ALREADY, show_alert=True)
+    store.write([(row, col, with_sub(e, d, m["name"]))])
+    store.log(m["tg_id"], m["name"], f"заміна за {e.name}: {ddmm(d)} {e.slot.label}")
+    args = dict(day=T.DAYS_FULL[e.weekday], date=ddmm(d), slot=e.slot.label, name=e.name, sub=m["name"])
+    await q.answer("✅")
+    try:
+        await ctx.bot.edit_message_text(T.REPLACE_DONE_GROUP.format(**args), chat_id=GROUP_ID, message_id=gmid)
+    except TelegramError:
+        pass
+    if q.message and q.message.chat.type == "private":
+        await q.edit_message_text(T.REPLACE_DONE_SUB.format(**args))
+    else:
+        await dm(ctx.bot, m["tg_id"], T.REPLACE_DONE_SUB.format(**args))
+    owner = store.find_member(e.name)
+    for uid in {req, owner["tg_id"] if owner else req} - {m["tg_id"]}:
+        await dm(ctx.bot, uid, T.REPLACE_DONE_REQUESTER.format(**args))
+
+
+# ---------- «сьогодні» ----------
+
+def today_message(grid, d):
+    lines, kb = [], []
+    for s in grid.slots:
+        people = grid.people_on(d, s)
+        need = MIN_PEOPLE - len(people)
+        names = ", ".join(people) or T.NOBODY
+        if need > 0:
+            lines.append(T.TODAY_LINE_LOW.format(slot=s.label, people=names, n=need))
+            if grid.free_cells(d.weekday(), s) and not ended(d, s):
+                kb.append([Btn(T.BTN_TODAY.format(slot=s.label), callback_data=f"t:{d:%Y%m%d}:{s.key}")])
+        else:
+            lines.append(T.TODAY_LINE_OK.format(slot=s.label, people=names))
+    text = T.TODAY_POST.format(day=T.DAYS_FULL[d.weekday()], date=ddmm(d), items="\n".join(lines))
+    return text + (T.TODAY_FOOTER if kb else T.TODAY_ALL_GOOD), Kb(kb) if kb else None, bool(kb)
+
+
+async def post_today(ctx, force=False):
+    d = today()
+    grid = store.grid(d)
+    if d.weekday() not in grid.days.values():
+        return None
+    text, kb, needed = today_message(grid, d)
+    if needed or force:
+        return await to_group(ctx.bot, TOPIC_TODAY, text, kb)
+
+
+async def today_signup(update: Update, ctx, a):
+    q = update.callback_query
+    m = store.member(q.from_user.id)
+    if not m:
+        return await q.answer(T.NOT_REGISTERED_ALERT.format(bot=ctx.bot.username), show_alert=True)
+    d = datetime.strptime(a[0], "%Y%m%d").date()
+    grid = store.grid(today())
+    s = grid.slot_by_key(a[1])
+    if d != today() or any(same_person(p, m["name"]) for p in grid.people_on(d, s)):
+        return await q.answer(T.ALREADY if d == today() else T.STALE, show_alert=True)
+    free = grid.free_cells(d.weekday(), s)
+    if not free:
+        return await q.answer(T.FULL, show_alert=True)
+    store.write([(*free[0], f"{m['name']} {ddmm(d)}")])
+    store.log(m["tg_id"], m["name"], f"запис на сьогодні: {s.label}")
+    await q.answer(T.TODAY_DONE.format(slot=s.label), show_alert=True)
+    text, kb, _ = today_message(store.grid(d), d)
+    await q.edit_message_text(text, reply_markup=kb)
 
 
 # ---------- кнопки під повідомленнями ----------
 
 async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
+    kind, *a = q.data.split(":")
+    if kind == "r":
+        return await can_replace(update, ctx, a)
+    if kind == "t":
+        return await today_signup(update, ctx, a)
     await q.answer()
     m = await registered(update)
     if not m:
         return
     name, uid = m["name"], m["tg_id"]
-    kind, *a = q.data.split(":")
     grid = store.grid(today())
 
     if kind == "signup":
@@ -194,7 +382,7 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         w, s = int(a[0]), grid.slot_by_key(a[1])
         weekly = [e.name for e in grid.entries(w, s) if e.kind != "once"]
         opts = [[Btn(T.BTN_WEEKLY, callback_data=f"p:{w}:{s.key}")]]
-        opts += [[Btn(f"1️⃣ Разово {d:%d.%m}", callback_data=f"o:{w}:{s.key}:{d:%Y%m%d}")]
+        opts += [[Btn(f"1️⃣ Разово {ddmm(d)}", callback_data=f"o:{w}:{s.key}:{d:%Y%m%d}")]
                  for d in next_dates(w, s)]
         opts.append([Btn(T.BTN_BACK, callback_data=f"d:{w}")])
         text = T.PICK_TYPE.format(day=T.DAYS_FULL[w], slot=s.label, people=", ".join(weekly) or T.NOBODY)
@@ -208,7 +396,7 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         else:
             d = datetime.strptime(a[2], "%Y%m%d").date()
             busy = any(same_person(p, name) for p in grid.people_on(d, s))
-            text, done = f"{name} {d:%d.%m}", T.DONE_ONCE.format(day=T.DAYS_FULL[w], date=f"{d:%d.%m}", slot=s.label)
+            text, done = f"{name} {ddmm(d)}", T.DONE_ONCE.format(day=T.DAYS_FULL[w], date=ddmm(d), slot=s.label)
         free = grid.free_cells(w, s)
         if busy or not free:
             return await q.edit_message_text(T.ALREADY if busy else T.FULL)
@@ -225,12 +413,97 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             return await q.edit_message_text(T.CONFIRM_CANCEL.format(item=item), reply_markup=Kb([[
                 Btn(T.BTN_YES_CANCEL, callback_data=f"X:{e.row}:{e.col}"), Btn(T.BTN_NO, callback_data="no")]]))
         # якщо когось вже домовились замінити - заміна лишається разовим записом
-        store.write([(e.row, e.col, f"{e.sub} {e.date:%d.%m}" if e.kind == "replaced" else "")])
+        store.write([(e.row, e.col, f"{e.sub} {ddmm(e.date)}" if e.kind == "replaced" else "")])
         store.log(uid, name, "скасування: " + item)
         return await q.edit_message_text(T.CANCELLED.format(item=item))
 
+    if kind in ("w", "q"):   # заміна: w - вибір дати, q - публікація запиту
+        e = grid.entry_at(int(a[0]), int(a[1]))
+        if not e or not (same_person(e.name, name) or await is_admin(ctx.bot, uid)):
+            return await q.edit_message_text(T.STALE)
+        if kind == "w":
+            if e.kind == "replaced":
+                return await q.edit_message_text(T.REPLACE_BUSY.format(date=ddmm(e.date)))
+            dates = [e.date] if e.kind == "once" else next_dates(e.weekday, e.slot)
+            kb = [[Btn(f"{T.DAYS[d.weekday()]} {ddmm(d)}", callback_data=f"q:{e.row}:{e.col}:{d:%Y%m%d}")]
+                  for d in dates]
+            text = T.PICK_REPLACE_DATE.format(day=T.DAYS_FULL[e.weekday], slot=e.slot.label)
+            return await q.edit_message_text(text, reply_markup=Kb(kb))
+        d = datetime.strptime(a[2], "%Y%m%d").date()
+        if e.person_on(d) != e.name:
+            return await q.edit_message_text(T.STALE)
+        ok = await post_replacement(ctx, e, d, uid)
+        if ok:
+            store.log(uid, name, f"запит на заміну: {e.name}, {ddmm(d)} {e.slot.label}")
+        posted_text = T.REPLACE_POSTED if same_person(e.name, name) else T.REPLACE_POSTED_ADMIN
+        return await q.edit_message_text(posted_text if ok else T.REPLACE_DUP)
+
     if kind == "no":
         return await q.edit_message_text(T.KEPT)
+
+    if kind == "set":
+        if a[0] == "rename":
+            return await ask_rename(update, ctx, m)
+        store.set_notify(uid, a[1] == "1")
+        return await show_settings(update, ctx, store.member(uid))
+
+    if kind == "ad" and await is_admin(ctx.bot, uid):
+        if a[0] == "post":
+            await post_schedule(ctx)
+            return await q.message.reply_text(T.POSTED)
+        if a[0] == "today":
+            return await q.message.reply_text(T.POSTED if await post_today(ctx, force=True) else T.NOTHING_TODAY)
+        if a[0] == "cleanup":
+            return await q.message.reply_text(T.CLEANUP_DONE.format(n=cleanup()))
+        if a[0] == "repl":
+            return await q.message.reply_text(T.PICK_DAY, reply_markup=days_kb(grid, "ad:d"))
+        if a[0] == "d":
+            w = int(a[1])
+            rows = [[Btn(s.label, callback_data=f"ad:s:{w}:{s.key}")] for s in grid.slots]
+            return await q.edit_message_text(T.PICK_SLOT.format(day=T.DAYS_FULL[w]), reply_markup=Kb(rows))
+        if a[0] == "s":
+            w, s = int(a[1]), grid.slot_by_key(a[2])
+            rows = [[Btn(e.name + (f" ({ddmm(e.date)})" if e.kind == "once" else ""), callback_data=f"w:{e.row}:{e.col}")]
+                    for e in grid.entries(w, s)]
+            return await q.edit_message_text(T.ADMIN_PICK_PERSON.format(day=T.DAYS_FULL[w], slot=s.label),
+                                             reply_markup=Kb(rows or [[Btn(T.BTN_BACK, callback_data=f"ad:d:{w}")]]))
+
+
+# ---------- група ----------
+
+async def on_group_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """У темі заміни людина пише текстом - підказуємо бота (не частіше разу на 6 год)."""
+    msg = update.message
+    if not (AUTO_REPLY and msg and msg.message_thread_id == TOPIC_REPLACE and ASK_RE.search(msg.text or "")):
+        return
+    seen = ctx.bot_data.setdefault("auto_reply", {})
+    if clock.time() - seen.get(msg.from_user.id, 0) < 6 * 3600:
+        return
+    seen[msg.from_user.id] = clock.time()
+    await msg.reply_text(T.AUTO_REPLY, reply_markup=Kb([[Btn(T.BTN_OPEN_BOT, url=bot_link(ctx, "mine"))]]))
+
+
+async def post_schedule(ctx):
+    t = today()
+    grid = store.grid(t)
+    kb = Kb([[Btn(T.BTN_SIGNUP, url=bot_link(ctx, "signup"))]])
+    await to_group(ctx.bot, TOPIC_SCHEDULE, schedule_caption(grid, t, T.GROUP_SCHEDULE_HINT), kb,
+                   photo=render(grid, t, MIN_PEOPLE))
+
+
+async def remind_job(ctx):
+    d = today() + timedelta(1)
+    grid = store.grid(today())
+    members = [m for m in store.members() if m["notify"]]
+    for s in grid.slots:
+        for e in grid.entries(d.weekday(), s):
+            person = e.person_on(d)
+            m = next((m for m in members if person and same_person(m["name"], person)), None)
+            if m:
+                kb = Kb([[Btn(T.BTN_CANT_COME, callback_data=f"q:{e.row}:{e.col}:{d:%Y%m%d}")]]) \
+                    if person == e.name else None
+                await dm(ctx.bot, m["tg_id"], T.REMINDER.format(day=T.DAYS_FULL[d.weekday()], date=ddmm(d),
+                                                                slot=s.label), kb)
 
 
 # ---------- очищення ----------
@@ -243,13 +516,16 @@ def cleanup() -> int:
     return len(changes)
 
 
-async def cleanup_cmd(update: Update, ctx):
-    if await is_admin(ctx.bot, update.effective_user.id):
-        await update.message.reply_text(T.CLEANUP_DONE.format(n=cleanup()))
-
-
 async def cleanup_job(ctx):
     cleanup()
+
+
+async def schedule_job(ctx):
+    await post_schedule(ctx)
+
+
+async def today_job(ctx):
+    await post_today(ctx)
 
 
 async def on_error(update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -262,6 +538,11 @@ async def post_init(app):
     await app.bot.set_my_commands([BotCommand("start", "Головне меню")])
 
 
+def hhmm(s):
+    h, m = map(int, s.split(":"))
+    return time(h, m, tzinfo=TZ)
+
+
 def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -269,11 +550,19 @@ def main():
            .defaults(Defaults(parse_mode=ParseMode.HTML, tzinfo=TZ)).build())
     private = filters.ChatType.PRIVATE
     app.add_handler(CommandHandler(["start", "menu"], start, filters=private))
-    app.add_handler(CommandHandler("cleanup", cleanup_cmd, filters=private))
     app.add_handler(MessageHandler(private & filters.TEXT & ~filters.COMMAND, on_text))
+    app.add_handler(MessageHandler(filters.Chat(GROUP_ID) & filters.TEXT & ~filters.COMMAND, on_group_text))
     app.add_handler(CallbackQueryHandler(on_button))
     app.add_error_handler(on_error)
-    app.job_queue.run_daily(cleanup_job, time(0, 5, tzinfo=TZ))
+    jq = app.job_queue
+    jq.run_daily(cleanup_job, hhmm("00:05"))
+    if SCHEDULE_POST:
+        days, at = SCHEDULE_POST.split()
+        jq.run_daily(schedule_job, hhmm(at), days=tuple(DOW[x] for x in days.split(",")))
+    if TODAY_POST:
+        jq.run_daily(today_job, hhmm(TODAY_POST))
+    if REMIND_TIME:
+        jq.run_daily(remind_job, hhmm(REMIND_TIME))
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 

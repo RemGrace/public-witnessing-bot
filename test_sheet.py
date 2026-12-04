@@ -1,7 +1,7 @@
 """python test_sheet.py - перевірка розбору сітки без мережі."""
 from datetime import date
 
-from sheet import Grid, parse_cell, parse_grid, same_person
+from sheet import Grid, parse_cell, parse_grid, same_person, with_sub
 
 TODAY = date(2026, 12, 4)  # пʼятниця
 HEAD = ["", "ПОНЕДЕЛЬНИК", "ВТОРНИК", "СРЕДА", "ЧЕТВЕРГ", "ПЯТНИЦА", "СУББОТА", "ВОСКРЕСЕНЬЕ"]
@@ -42,6 +42,7 @@ def test_cells():
     assert parse_cell("Іван 31.02", TODAY)[0] == "weekly"
     k, n, d, sub = parse_cell("Савчук Дмитро (10.12 заміна: Мороз Віктор)", TODAY)
     assert (k, n, d, sub) == ("replaced", "Савчук Дмитро", date(2026, 12, 10), "Мороз Віктор")
+    assert parse_cell("Савчук Дмитро (10.12 → Мороз Віктор)", TODAY)[3] == "Мороз Віктор"
     assert same_person("Денис Гончар", "гончар  денис") and not same_person("", "")
     assert same_person("Пʼятак Ольга", "П'ятак Ольга")
 
@@ -63,7 +64,16 @@ def test_person_cleanup_rename():
     g.today = date(2026, 12, 11)
     assert sorted(g.cleanup_changes()) == [(4, 6, ""), (6, 4, "Савчук Дмитро"), (10, 2, "")]
     assert grid().rename_changes("Віктор Мороз", "Мороз Віталій") == [
-        (6, 4, "Савчук Дмитро (10.12 заміна: Мороз Віталій)")]
+        (6, 4, "Савчук Дмитро (10.12 → Мороз Віталій)")]
+
+
+
+def test_with_sub():
+    g = grid()
+    weekly = g.entry_at(2, 1)        # Коваленко Ірина, пн 14:00
+    once = g.entry_at(4, 6)          # Петренко Олег 05.12
+    assert with_sub(weekly, date(2026, 12, 7), "Мороз Віктор") == "Коваленко Ірина (07.12 → Мороз Віктор)"
+    assert with_sub(once, date(2026, 12, 5), "Мороз Віктор") == "Мороз Віктор 05.12"
 
 
 if __name__ == "__main__":

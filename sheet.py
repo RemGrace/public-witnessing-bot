@@ -3,7 +3,8 @@
 Формат клітинки:
   "Прізвище Ім'я"                         - щотижня
   "Прізвище Ім'я 12.12"                   - разово на дату
-  "Прізвище Ім'я (12.12 заміна: Інший І.)" - щотижня, але 12.12 замість нього інший
+  "Прізвище Ім'я (12.12 → Інший Ім'я)"   - щотижня, але 12.12 замість нього інший
+                                           (старий запис «(12.12 заміна: …)» теж читається)
 """
 import os
 import re
@@ -14,7 +15,7 @@ from zoneinfo import ZoneInfo
 DAY_PREFIXES = [("пон",), ("вів", "вто"), ("сер", "сре"), ("чет",),
                 ("п'я", "пят", "пя"), ("суб",), ("нед", "вос")]
 SLOT_RE = re.compile(r"(\d{1,2})[:.](\d{2})\s*[-–—]\s*(\d{1,2})[:.](\d{2})")
-REPL_RE = re.compile(r"^(.+?)\s*\((\d{1,2})\.(\d{1,2})\s*заміна:\s*(.+?)\)\s*$", re.I)
+REPL_RE = re.compile(r"^(.+?)\s*\((\d{1,2})\.(\d{1,2})\s*(?:→|->|заміна:)\s*(.+?)\)\s*$", re.I)
 ONCE_RE = re.compile(r"^(.+?)\s+(\d{1,2})\.(\d{1,2})\.?$")
 
 
@@ -68,7 +69,7 @@ class Entry:
         if self.kind == "once":
             return f"{self.name} {self.date:%d.%m}"
         if self.kind == "replaced":
-            return f"{self.name} ({self.date:%d.%m} заміна: {self.sub})"
+            return f"{self.name} ({self.date:%d.%m} → {self.sub})"
         return self.name
 
     def person_on(self, d: date) -> str | None:
@@ -154,6 +155,11 @@ class Grid:
         return out
 
 
+def with_sub(e: Entry, d: date, sub: str) -> str:
+    """Текст клітинки після того, як sub погодився замінити e в дату d."""
+    return f"{sub} {d:%d.%m}" if e.kind == "once" else replace(e, kind="replaced", date=d, sub=sub).text
+
+
 def _weekday(header: str):
     h = _apos(header).strip().lower()
     return next((i for i, ps in enumerate(DAY_PREFIXES) if h.startswith(ps)), None)
@@ -230,6 +236,19 @@ class Store:
                 row += [""] * (5 - len(row))
                 return {"row": i, "tg_id": tg_id, "username": row[1], "name": row[2], "notify": row[3] != "ні"}
         return None
+
+    def members(self) -> list:
+        rows = self.members_ws.get_all_values()[1:]
+        return [{"tg_id": int(r[0]), "name": r[2], "notify": (r + [""] * 5)[3] != "ні"}
+                for r in rows if r and r[0].lstrip("-").isdigit()]
+
+    def find_member(self, name: str):
+        return next((m for m in self.members() if same_person(m["name"], name)), None)
+
+    def set_notify(self, tg_id: int, on: bool):
+        m = self.member(tg_id)
+        if m:
+            self.members_ws.update([["так" if on else "ні"]], f"D{m['row']}")
 
     def save_member(self, tg_id: int, username: str, name: str):
         m = self.member(tg_id)
