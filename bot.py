@@ -261,8 +261,10 @@ async def show_mine(update, ctx, m):
         return await update.effective_chat.send_message(
             T.MINE_NONE, reply_markup=Kb([[Btn(T.BTN_SIGNUP, callback_data="signup")]]))
     items = "\n".join("• " + describe(e, m["name"]) for e in mine)
-    kb = [[Btn(T.BTN_REPLACE.format(short=short(e)), callback_data=f"w:{e.row}:{e.col}"),
-           Btn(T.BTN_CANCEL.format(short=short(e)), callback_data=f"x:{e.row}:{e.col}")]
+    # разовий запис можна лише скасувати; постійний - заміна на дату або виписатися зовсім
+    kb = [[Btn(T.BTN_CANCEL.format(short=short(e)), callback_data=f"x:{e.row}:{e.col}")] if e.kind == "once" else
+          [Btn(T.BTN_REPLACE.format(short=short(e)), callback_data=f"w:{e.row}:{e.col}"),
+           Btn(T.BTN_UNSUB, callback_data=f"x:{e.row}:{e.col}")]
           for e in mine if same_person(e.name, m["name"])]
     await update.effective_chat.send_message(T.MINE.format(items=items), reply_markup=Kb(kb))
 
@@ -434,8 +436,9 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         w, s = int(a[0]), grid.slot_by_key(a[1])
         weekly = [e.name for e in grid.entries(w, s) if e.kind != "once"]
         opts = [[Btn(T.BTN_WEEKLY, callback_data=f"p:{w}:{s.key}")]]
-        opts += [[Btn(T.BTN_ONCE.format(date=ddmm(d)), callback_data=f"o:{w}:{s.key}:{d:%Y%m%d}")]
-                 for d in next_dates(w, s)]
+        # разово - лише на найближчу дату: клітинка одна, кілька тижнів наперед у неї не вмістити
+        d = next_dates(w, s, 1)[0]
+        opts.append([Btn(T.BTN_ONCE.format(date=ddmm(d)), callback_data=f"o:{w}:{s.key}:{d:%Y%m%d}")])
         opts.append([Btn(T.BTN_BACK, callback_data=f"d:{w}")])
         text = T.PICK_TYPE.format(day=T.DAYS_FULL[w], slot=s.label, people=", ".join(weekly) or T.NOBODY)
         return await q.edit_message_text(text, reply_markup=Kb(opts))
@@ -447,6 +450,8 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             text, done = name, T.DONE_WEEKLY.format(day=T.DAYS_FULL[w], slot=s.label)
         else:
             d = datetime.strptime(a[2], "%Y%m%d").date()
+            if d != next_dates(w, s, 1)[0]:
+                return await q.edit_message_text(T.STALE)
             busy = any(same_person(p, name) for p in grid.people_on(d, s))
             text, done = f"{name} {ddmm(d)}", T.DONE_ONCE.format(day=T.DAYS_FULL[w], date=ddmm(d), slot=s.label)
         free = grid.free_cells(w, s)
@@ -476,7 +481,9 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         if kind == "w":
             if e.kind == "replaced":
                 return await q.edit_message_text(T.REPLACE_BUSY.format(date=ddmm(e.date)))
-            dates = [e.date] if e.kind == "once" else next_dates(e.weekday, e.slot)
+            if e.kind == "once":   # разовий запис лише скасовують
+                return await q.edit_message_text(T.STALE)
+            dates = next_dates(e.weekday, e.slot)
             kb = [[Btn(f"{T.DAYS[d.weekday()]} {ddmm(d)}", callback_data=f"q:{e.row}:{e.col}:{d:%Y%m%d}")]
                   for d in dates]
             text = T.PICK_REPLACE_DATE.format(day=T.DAYS_FULL[e.weekday], slot=e.slot.label)
@@ -521,8 +528,7 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             return await q.edit_message_text(T.PICK_SLOT.format(day=T.DAYS_FULL[w]), reply_markup=Kb(rows))
         if a[0] == "s":
             w, s = int(a[1]), grid.slot_by_key(a[2])
-            rows = [[Btn(e.name + (f" ({ddmm(e.date)})" if e.kind == "once" else ""), callback_data=f"w:{e.row}:{e.col}")]
-                    for e in grid.entries(w, s)]
+            rows = [[Btn(e.name, callback_data=f"w:{e.row}:{e.col}")] for e in grid.entries(w, s) if e.kind != "once"]
             return await q.edit_message_text(T.ADMIN_PICK_PERSON.format(day=T.DAYS_FULL[w], slot=s.label),
                                              reply_markup=Kb(rows or [[Btn(T.BTN_BACK, callback_data=f"ad:d:{w}")]]))
 
@@ -561,8 +567,9 @@ async def remind_job(ctx):
             m = next((m for m in members if person and same_person(m["name"], person)), None)
             if m:
                 with lang(mlang(m)):
-                    kb = Kb([[Btn(T.BTN_CANT_COME, callback_data=f"q:{e.row}:{e.col}:{d:%Y%m%d}")]]) \
-                        if person == e.name else None
+                    # разовий - просто скасування, постійний - пошук заміни
+                    data = f"x:{e.row}:{e.col}" if e.kind == "once" else f"q:{e.row}:{e.col}:{d:%Y%m%d}"
+                    kb = Kb([[Btn(T.BTN_CANT_COME, callback_data=data)]]) if person == e.name else None
                     await dm(ctx.bot, m["tg_id"], T.REMINDER.format(day=T.DAYS_FULL[d.weekday()], date=ddmm(d),
                                                                     slot=s.label), kb)
 
