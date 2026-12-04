@@ -1,6 +1,7 @@
 """Telegram-бот запису на стенд. Запуск: python bot.py [шлях до .env]"""
 import asyncio
 from contextlib import suppress
+from dataclasses import replace
 import logging
 import os
 import re
@@ -266,11 +267,15 @@ async def show_mine(update, ctx, m):
         return await update.effective_chat.send_message(
             T.MINE_NONE, reply_markup=Kb([[Btn(T.BTN_SIGNUP, callback_data="signup")]]))
     items = "\n".join("• " + describe(e, m["name"]) for e in mine)
-    # разовий запис можна лише скасувати; постійний - заміна на дату або виписатися зовсім
-    kb = [[Btn(T.BTN_CANCEL.format(short=short(e)), callback_data=f"x:{e.row}:{e.col}")] if e.kind == "once" else
-          [Btn(T.BTN_REPLACE.format(short=short(e)), callback_data=f"w:{e.row}:{e.col}"),
-           Btn(T.BTN_UNSUB, callback_data=f"x:{e.row}:{e.col}")]
-          for e in mine if same_person(e.name, m["name"])]
+    def buttons(e):
+        cancel = Btn(T.BTN_CANCEL.format(short=short(e)), callback_data=f"x:{e.row}:{e.col}")
+        if not same_person(e.name, m["name"]):   # я когось замінюю - можу відмовитись
+            return [Btn(T.BTN_CANCEL.format(short=f"{short(e)} {ddmm(e.date)}"), callback_data=f"x:{e.row}:{e.col}")]
+        # разовий запис можна лише скасувати; постійний - заміна на дату або виписатися зовсім
+        return [cancel] if e.kind == "once" else [
+            Btn(T.BTN_REPLACE.format(short=short(e)), callback_data=f"w:{e.row}:{e.col}"),
+            Btn(T.BTN_UNSUB, callback_data=f"x:{e.row}:{e.col}")]
+    kb = [buttons(e) for e in mine]
     await update.effective_chat.send_message(T.MINE.format(items=items), reply_markup=Kb(kb))
 
 
@@ -486,12 +491,26 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     if kind in ("x", "X"):
         e = grid.entry_at(int(a[0]), int(a[1]))
-        if not e or not same_person(e.name, name):
+        as_sub = e and e.kind == "replaced" and same_person(e.sub, name) and not same_person(e.name, name)
+        if not e or not (same_person(e.name, name) or as_sub):
             return await q.edit_message_text(T.STALE)
         item = describe(e, name)
         if kind == "x":
             return await q.edit_message_text(T.CONFIRM_CANCEL.format(item=item), reply_markup=Kb([[
                 Btn(T.BTN_YES_CANCEL, callback_data=f"X:{e.row}:{e.col}"), Btn(T.BTN_NO, callback_data="no")]]))
+        if as_sub:   # відмова від заміни: клітинка знову постійного учасника, запит - знову в групу
+            store.write([(e.row, e.col, e.name)])
+            store.log(uid, name, "відмова від заміни: " + item)
+            await q.edit_message_text(T.SUB_CANCELLED.format(item=item))
+            owner = next((x for x in store.members() if same_person(x["name"], e.name)), None)
+            ctx.bot_data.get("posted", set()).discard((e.row, e.col, e.date))
+            await post_replacement(ctx, replace(e, kind="weekly", date=None, sub=""), e.date,
+                                   owner["tg_id"] if owner else uid)
+            if owner:
+                with lang(mlang(owner)):
+                    await dm(ctx.bot, owner["tg_id"], T.SUB_CANCELLED_OWNER.format(
+                        sub=name, day=T.DAYS_FULL[e.weekday], date=ddmm(e.date), slot=e.slot.label))
+            return
         # якщо когось вже домовились замінити - заміна лишається разовим записом
         store.write([(e.row, e.col, f"{e.sub} {ddmm(e.date)}" if e.kind == "replaced" else "")])
         store.log(uid, name, "скасування: " + item)
