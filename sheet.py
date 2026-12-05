@@ -212,7 +212,7 @@ def parse_grid(values: list, merges: list, today: date, notes: dict = None) -> G
 
 # ---------- робота з Google API ----------
 
-MEMBERS_HEADER = ["tg_id", "username", "Ім'я", "Сповіщення", "Зареєстровано", "Мова"]
+MEMBERS_HEADER = ["tg_id", "username", "Ім'я", "Сповіщення", "Зареєстровано", "Мова", "Нагадування"]
 LOG_HEADER = ["Час", "tg_id", "Ім'я", "Дія"]
 
 
@@ -281,15 +281,15 @@ class Store:
     def member(self, tg_id: int):
         for i, row in enumerate(self.members_ws.get_all_values()[1:], start=2):
             if row and row[0] == str(tg_id):
-                row += [""] * (6 - len(row))
+                row += [""] * (7 - len(row))
                 return {"row": i, "tg_id": tg_id, "username": row[1], "name": row[2], "notify": row[3] != "ні",
-                        "lang": row[5]}
+                        "lang": row[5], "remind": row[6]}
         return None
 
     def members(self) -> list:
         rows = self.members_ws.get_all_values()[1:]
-        return [{"tg_id": int(r[0]), "name": r[2], "notify": r[3] != "ні", "lang": r[5]}
-                for r in (r + [""] * (6 - len(r)) for r in rows) if r[0].lstrip("-").isdigit()]
+        return [{"tg_id": int(r[0]), "name": r[2], "notify": r[3] != "ні", "lang": r[5], "remind": r[6]}
+                for r in (r + [""] * (7 - len(r)) for r in rows) if r[0].lstrip("-").isdigit()]
 
     def find_member(self, name: str):
         return next((m for m in self.members() if same_person(m["name"], name)), None)
@@ -298,6 +298,12 @@ class Store:
         m = self.member(tg_id)
         if m:
             self.members_ws.update([["так" if on else "ні"]], f"D{m['row']}")
+
+    def set_remind(self, tg_id: int, value: str):
+        """value: «напередодні 19:00» або «у день 08:00»."""
+        m = self.member(tg_id)
+        if m:
+            self.members_ws.update([[value]], f"G{m['row']}")
 
     def set_lang(self, tg_id: int, code: str):
         m = self.member(tg_id)

@@ -113,11 +113,27 @@ def short(e: Entry) -> str:
     return f"{T.DAYS[e.weekday]} {e.slot.start}" + (f" {ddmm(e.date)}" if e.kind == "once" else "")
 
 
+# (днів до служіння, час): напередодні ввечері або вранці в день служіння
+REMIND_OPTIONS = [(1, "18:00"), (1, "19:00"), (1, "20:00"), (1, "21:00"), (0, "08:00"), (0, "10:00"), (0, "12:00")]
+
+
+def remind_of(m) -> tuple:
+    """Коли людині нагадувати; в «Учасниках» - «напередодні 19:00» / «у день 08:00», порожньо - як для всіх."""
+    v = (m.get("remind") or "").strip()
+    if re.fullmatch(r"(напередодні|у день) \d\d:\d\d", v):
+        return 0 if v.startswith("у день") else 1, v[-5:]
+    return 1, REMIND_TIME
+
+
+def when(opt) -> str:
+    return (T.WHEN_EVE if opt[0] else T.WHEN_DAY).format(time=opt[1])
+
+
 def remind_hint(m) -> str:
     """Коли прийде нагадування (або як його ввімкнути)."""
     if not REMIND_TIME:
         return ""
-    return T.REMIND_HINT.format(time=REMIND_TIME) if m["notify"] else T.REMIND_OFF_HINT
+    return T.REMIND_HINT.format(when=when(remind_of(m))) if m["notify"] else T.REMIND_OFF_HINT
 
 
 def asked_replacement(grid, weekday, slot, d, name) -> bool:
@@ -234,11 +250,13 @@ async def ask_rename(update, ctx, m):
 
 
 async def show_settings(update, ctx, m):
-    text = T.SETTINGS.format(name=m["name"], notify=T.NOTIFY_ON.format(time=REMIND_TIME or "19:00") if m["notify"] else T.NOTIFY_OFF, lang=T.LANG_NAME)
+    text = T.SETTINGS.format(name=m["name"], notify=T.NOTIFY_ON.format(when=when(remind_of(m))) if m["notify"] and REMIND_TIME else
+                           T.NOTIFY_ON_ONLY if m["notify"] else T.NOTIFY_OFF, lang=T.LANG_NAME)
     kb = Kb([[Btn(T.BTN_RENAME, callback_data="set:rename")],
              [Btn(T.BTN_NOTIFY_OFF if m["notify"] else T.BTN_NOTIFY_ON,
-                  callback_data=f"set:notify:{0 if m['notify'] else 1}")],
-             [Btn(T.BTN_LANG, callback_data="set:lang")]])
+                  callback_data=f"set:notify:{0 if m['notify'] else 1}")]]
+            + ([[Btn(T.BTN_REMIND_TIME, callback_data="set:time")]] if m["notify"] and REMIND_TIME else [])
+            + [[Btn(T.BTN_LANG, callback_data="set:lang")]])
     if update.callback_query:
         return await update.callback_query.edit_message_text(text, reply_markup=kb)
     await fresh(ctx, await update.effective_chat.send_message(text, reply_markup=kb))
@@ -627,6 +645,15 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             LANG.set(code)
             await show_settings(update, ctx, store.member(uid))
             return await q.message.reply_text(T.LANG_CHANGED, reply_markup=menu(await is_admin(ctx.bot, uid)))
+        if a[0] == "time":   # вибір часу нагадування
+            cur = remind_of(m)
+            rows = [[Btn(("✅ " if o == cur else "") + when(o), callback_data=f"set:t:{o[0]}:{o[1].replace(':', '')}")]
+                    for o in REMIND_OPTIONS]
+            return await q.edit_message_text(T.PICK_REMIND, reply_markup=Kb(rows))
+        if a[0] == "t":
+            at = f"{a[2][:2]}:{a[2][2:]}"
+            store.set_remind(uid, ("напередодні " if a[1] == "1" else "у день ") + at)
+            return await show_settings(update, ctx, store.member(uid))
         store.set_notify(uid, a[1] == "1")
         return await show_settings(update, ctx, store.member(uid))
 
@@ -686,9 +713,12 @@ async def post_schedule(ctx):
 
 
 async def remind_job(ctx):
-    d = today() + timedelta(1)
+    opt = ctx.job.data   # (днів до служіння, час) - нагадуємо тим, хто обрав саме цей варіант
+    members = [m for m in store.members() if m["notify"] and remind_of(m) == opt]
+    if not members:
+        return
+    d = today() + timedelta(opt[0])
     grid = store.grid(today())
-    members = [m for m in store.members() if m["notify"]]
     for s in grid.slots:
         for e in grid.entries(d.weekday(), s):
             person = e.person_on(d)
@@ -698,7 +728,7 @@ async def remind_job(ctx):
                     # разовий - просто скасування, постійний - пошук заміни
                     data = f"x:{e.row}:{e.col}" if e.kind == "once" else f"q:{e.row}:{e.col}:{d:%Y%m%d}"
                     kb = Kb([[Btn(T.BTN_CANT_COME, callback_data=data)]]) if person == e.name else None
-                    await dm(ctx.bot, m["tg_id"], T.REMINDER.format(day=T.DAYS_FULL[d.weekday()], date=ddmm(d),
+                    await dm(ctx.bot, m["tg_id"], T.REMINDER.format(rel=T.REL[opt[0]], day=T.DAYS_FULL[d.weekday()], date=ddmm(d),
                                                                     slot=s.label), kb)
 
 
@@ -770,7 +800,8 @@ def main():
     if TODAY_POST:
         jq.run_daily(today_job, hhmm(TODAY_POST))
     if REMIND_TIME:
-        jq.run_daily(remind_job, hhmm(REMIND_TIME))
+        for opt in set(REMIND_OPTIONS) | {(1, REMIND_TIME)}:
+            jq.run_daily(remind_job, hhmm(opt[1]), data=opt, name=f"remind {opt}")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 
