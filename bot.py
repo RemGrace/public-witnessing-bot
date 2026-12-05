@@ -349,10 +349,32 @@ async def show_mine(update, ctx, m):
 async def show_admin(update, ctx, m):
     if not await is_admin(ctx.bot, m["tg_id"]):
         return await update.effective_chat.send_message(T.USE_MENU)
-    kb = Kb([[Btn(T.BTN_POST_SCHEDULE, callback_data="ad:post"), Btn(T.BTN_POST_TODAY, callback_data="ad:today")],
-             [Btn(T.BTN_ADMIN_REPLACE, callback_data="ad:repl")],
-             [Btn(T.BTN_CLEANUP, callback_data="ad:cleanup"), Btn(T.BTN_SHEET, url=SHEET_URL)]])
-    await fresh(ctx, await update.effective_chat.send_message(T.ADMIN, reply_markup=kb))
+    await fresh(ctx, await update.effective_chat.send_message(T.ADMIN, reply_markup=admin_kb()))
+
+
+def admin_kb():
+    return Kb([[Btn(T.BTN_POST_SCHEDULE, callback_data="ad:post"), Btn(T.BTN_POST_TODAY, callback_data="ad:today")],
+               [Btn(T.BTN_ADMIN_REPLACE, callback_data="ad:repl")]]
+              + ([[Btn(T.BTN_TODAY_CFG, callback_data="ad:tc")]] if TODAY_POST else [])
+              + [[Btn(T.BTN_CLEANUP, callback_data="ad:cleanup"), Btn(T.BTN_SHEET, url=SHEET_URL)]])
+
+
+TODAY_TIMES = sorted({"08:00", "09:00", "10:00", "11:00", "12:00", TODAY_POST} - {""})
+
+
+def today_cfg(ctx) -> dict:
+    """Коли публікувати «Сьогодні»: дні тижня (0 = Пн) і час. Задають відповідальні в боті."""
+    return ctx.bot_data.setdefault("today_post", {"days": list(range(7)), "time": TODAY_POST})
+
+
+def today_panel(ctx):
+    c = today_cfg(ctx)
+    day = lambda w: Btn(("✅" if w in c["days"] else "") + T.DAYS[w], callback_data=f"ad:td:{w}")
+    kb = [[day(w) for w in range(4)], [day(w) for w in range(4, 7)],
+          [Btn(("✅" if t == c["time"] else "") + t, callback_data=f"ad:tt:{t.replace(':', '')}") for t in TODAY_TIMES],
+          [Btn(T.BTN_DONE, callback_data="ad:menu")]]
+    days = ", ".join(T.DAYS[w] for w in sorted(c["days"])) or T.TODAY_OFF
+    return T.TODAY_CFG.format(time=c["time"], min=MIN_PEOPLE, days=days), Kb(kb)
 
 
 # ---------- заміни ----------
@@ -685,6 +707,17 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             return await q.message.reply_text(T.POSTED if await post_today(ctx, force=True) else T.NOTHING_TODAY)
         if a[0] == "cleanup":
             return await q.message.reply_text(T.CLEANUP_DONE.format(n=cleanup()))
+        if a[0] in ("td", "tt"):   # налаштування поста «Сьогодні»: день увімкнути/вимкнути, час
+            c = today_cfg(ctx)
+            if a[0] == "td":
+                c["days"] = sorted(set(c["days"]) ^ {int(a[1])})
+            else:
+                c["time"] = f"{a[1][:2]}:{a[1][2:]}"
+            store.log(uid, name, f"пост «Сьогодні»: {','.join(T.DAYS[w] for w in c['days']) or 'вимкнено'} о {c['time']}")
+        if a[0] in ("tc", "td", "tt"):
+            return await q.edit_message_text(*today_panel(ctx))
+        if a[0] == "menu":
+            return await q.edit_message_text(T.ADMIN, reply_markup=admin_kb())
         if a[0] == "repl":
             return await fresh(ctx, await q.message.reply_text(T.ADMIN_PICK_DAY, reply_markup=days_kb(grid, "ad:d")))
         if a[0] == "d":
@@ -771,7 +804,9 @@ async def schedule_job(ctx):
 
 
 async def today_job(ctx):
-    await post_today(ctx)
+    c = today_cfg(ctx)   # задача стоїть на кожен можливий час; публікуємо лише в обраний день і час
+    if ctx.job.data == c["time"] and today().weekday() in c["days"]:
+        await post_today(ctx)
 
 
 async def on_error(update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -818,7 +853,8 @@ def main():
         days, at = SCHEDULE_POST.split()
         jq.run_daily(schedule_job, hhmm(at), days=tuple(DOW[x] for x in days.split(",")))
     if TODAY_POST:
-        jq.run_daily(today_job, hhmm(TODAY_POST))
+        for t in TODAY_TIMES:
+            jq.run_daily(today_job, hhmm(t), data=t, name=f"today {t}")
     if REMIND_TIME:
         for opt in set(REMIND_OPTIONS) | {(1, REMIND_TIME)}:
             jq.run_daily(remind_job, hhmm(opt[1]), data=opt, name=f"remind {opt}")
