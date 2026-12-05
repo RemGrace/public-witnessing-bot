@@ -117,23 +117,39 @@ def short(e: Entry) -> str:
 REMIND_OPTIONS = [(1, "18:00"), (1, "19:00"), (1, "20:00"), (1, "21:00"), (0, "08:00"), (0, "10:00"), (0, "12:00")]
 
 
-def remind_of(m) -> tuple:
-    """Коли людині нагадувати; в «Учасниках» - «напередодні 19:00» / «у день 08:00», порожньо - як для всіх."""
+def remind_of(m) -> set:
+    """Коли людині нагадувати. В «Учасниках»: «напередодні 19:00, у день 08:00», «ні» - ніколи,
+    порожньо - як для всіх (напередодні о REMIND_TIME)."""
     v = (m.get("remind") or "").strip()
-    if re.fullmatch(r"(напередодні|у день) \d\d:\d\d", v):
-        return 0 if v.startswith("у день") else 1, v[-5:]
-    return 1, REMIND_TIME
+    if v == "ні":
+        return set()
+    found = {(0 if k == "у день" else 1, t) for k, t in re.findall(r"(напередодні|у день) (\d\d:\d\d)", v)}
+    return found or {(1, REMIND_TIME)}
 
 
-def when(opt) -> str:
-    return (T.WHEN_EVE if opt[0] else T.WHEN_DAY).format(time=opt[1])
+def remind_value(opts) -> str:
+    return ", ".join(("напередодні " if o[0] else "у день ") + o[1] for o in sorted(opts, reverse=True)) or "ні"
+
+
+def when(opts) -> str:
+    return T.AND.join((T.WHEN_EVE if o[0] else T.WHEN_DAY).format(time=o[1])
+                      for o in sorted(opts, reverse=True)) or T.NO_REMIND
 
 
 def remind_hint(m) -> str:
     """Коли прийде нагадування (або як його ввімкнути)."""
     if not REMIND_TIME:
         return ""
-    return T.REMIND_HINT.format(when=when(remind_of(m))) if m["notify"] else T.REMIND_OFF_HINT
+    return T.REMIND_HINT.format(when=when(remind_of(m))) if m["notify"] and remind_of(m) else T.REMIND_OFF_HINT
+
+
+def remind_picker(m):
+    """Два ряди: напередодні ввечері і в день служіння; у кожному - один час або нічого."""
+    cur = remind_of(m)
+    rows = [[Btn(("✅ " if o in cur else "🌙 " if o[0] else "☀️ ") + o[1],
+                 callback_data=f"set:t:{o[0]}:{o[1].replace(':', '')}") for o in REMIND_OPTIONS if o[0] == days]
+            for days in (1, 0)]
+    return T.PICK_REMIND.format(when=when(cur)), Kb(rows + [[Btn(T.BTN_DONE, callback_data="set:back")]])
 
 
 def asked_replacement(grid, weekday, slot, d, name) -> bool:
@@ -646,14 +662,18 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             await show_settings(update, ctx, store.member(uid))
             return await q.message.reply_text(T.LANG_CHANGED, reply_markup=menu(await is_admin(ctx.bot, uid)))
         if a[0] == "time":   # вибір часу нагадування
-            cur = remind_of(m)
-            rows = [[Btn(("✅ " if o == cur else "") + when(o), callback_data=f"set:t:{o[0]}:{o[1].replace(':', '')}")]
-                    for o in REMIND_OPTIONS]
-            return await q.edit_message_text(T.PICK_REMIND, reply_markup=Kb(rows))
-        if a[0] == "t":
-            at = f"{a[2][:2]}:{a[2][2:]}"
-            store.set_remind(uid, ("напередодні " if a[1] == "1" else "у день ") + at)
-            return await show_settings(update, ctx, store.member(uid))
+            return await q.edit_message_text(*remind_picker(m))
+        if a[0] == "t":   # натиснули час: увімкнути його (замість іншого в цьому ряду) або вимкнути
+            o, cur = (int(a[1]), f"{a[2][:2]}:{a[2][2:]}"), remind_of(m)
+            cur = cur - {o} if o in cur else {x for x in cur if x[0] != o[0]} | {o}
+            if not cur:   # зняли обидва - це те саме, що вимкнути сповіщення (а час - знову як для всіх)
+                store.set_remind(uid, "")
+                store.set_notify(uid, False)
+                return await show_settings(update, ctx, store.member(uid))
+            store.set_remind(uid, remind_value(cur))
+            return await q.edit_message_text(*remind_picker(store.member(uid)))
+        if a[0] == "back":
+            return await show_settings(update, ctx, m)
         store.set_notify(uid, a[1] == "1")
         return await show_settings(update, ctx, store.member(uid))
 
@@ -714,7 +734,7 @@ async def post_schedule(ctx):
 
 async def remind_job(ctx):
     opt = ctx.job.data   # (днів до служіння, час) - нагадуємо тим, хто обрав саме цей варіант
-    members = [m for m in store.members() if m["notify"] and remind_of(m) == opt]
+    members = [m for m in store.members() if m["notify"] and opt in remind_of(m)]
     if not members:
         return
     d = today() + timedelta(opt[0])
