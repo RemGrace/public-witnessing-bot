@@ -187,17 +187,6 @@ def wx_names(ctx, d) -> list:
     return [v["name"] for k, v in wx_out(ctx).items() if k[2] == d]
 
 
-def soon_date(e, name):
-    """Найближча дата, коли людина стоїть у цій клітинці, якщо це сьогодні чи завтра (для «🌦 Не вийду»)."""
-    if e.kind == "once" or (e.kind == "replaced" and not same_person(e.name, name)):
-        d = e.date
-    else:
-        d = next_dates(e.weekday, e.slot, 1)[0]
-        if e.kind == "replaced" and e.date == d:   # цього дня мене вже замінюють
-            return None
-    return d if d and (d - today()).days in (0, 1) and not ended(d, e.slot) else None
-
-
 def days_kb(grid, prefix="d"):
     btns = [Btn(T.DAYS_FULL[w], callback_data=f"{prefix}:{w}") for w in sorted(grid.days.values())]
     return Kb([btns[i:i + 3] for i in range(0, len(btns), 3)])
@@ -339,7 +328,26 @@ async def ask_day(update, ctx, m):
     await fresh(ctx, await update.effective_chat.send_message(T.PICK_DAY, reply_markup=days_kb(store.grid(today()))))
 
 
-async def show_mine(update, ctx, m):
+def searching(ctx, e) -> list:
+    """Дати, на які людина просила заміну і її ще не знайшли."""
+    return sorted(k[2] for k, v in requests(ctx).items()
+                  if k[:2] == (e.row, e.col) and v["state"] == "open" and not ended(k[2], e.slot))
+
+
+def outs(ctx, e) -> list:
+    """Дати, коли людина не вийде через погоду."""
+    return sorted(k[2] for k in wx_out(ctx) if k[:2] == (e.row, e.col))
+
+
+def status(ctx, e, me) -> str:
+    """Опис запису і що з ним зараз: шукаємо заміну, не вийде через погоду."""
+    found = searching(ctx, e) if same_person(e.name, me) else []
+    return (describe(e, me) + (T.SEARCHING.format(dates=", ".join(map(ddmm, found))) if found else "")
+            + "".join(T.WX_OUT_MINE.format(date=ddmm(d)) for d in outs(ctx, e)))
+
+
+def mine_view(ctx, m):
+    """«Мої записи»: список і по одній кнопці на запис. Що робити із записом - на наступному кроці."""
     grid = store.grid(today())
     # минулі разові записи ще до нічного очищення не показуємо
     def past(e):   # разовий запис чи моя заміна вже минули (постійний запис, де минула заміна, лишається)
@@ -349,38 +357,33 @@ async def show_mine(update, ctx, m):
         e.date if e.kind == "once" or not same_person(e.name, m["name"]) else next_dates(e.weekday, e.slot, 1)[0],
         e.slot.start))
     if not mine:
-        return await fresh(ctx, await update.effective_chat.send_message(
-            T.MINE_NONE, reply_markup=Kb([[Btn(T.BTN_SIGNUP, callback_data="signup")]])))
-    def searching(e):   # дати, на які людина просила заміну і її ще не знайшли
-        return sorted(k[2] for k, v in requests(ctx).items()
-                      if k[:2] == (e.row, e.col) and v["state"] == "open" and not ended(k[2], e.slot))
-    def outs(e):   # дати, коли людина не вийде через погоду
-        return sorted(k[2] for k in wx_out(ctx) if k[:2] == (e.row, e.col))
-    items = "\n".join("• " + describe(e, m["name"]) + (T.SEARCHING.format(dates=", ".join(map(ddmm, searching(e))))
-                                                         if same_person(e.name, m["name"]) and searching(e) else "")
-                      + "".join(T.WX_OUT_MINE.format(date=ddmm(d)) for d in outs(e))
-                       for e in mine)
-    def buttons(e):   # кожна дія - окремим рядком: так на телефоні видно, до якого запису кнопка
-        if not same_person(e.name, m["name"]):   # я когось замінюю - можу відмовитись
-            rows = [[Btn(T.BTN_CANCEL.format(short=f"{short(e)} {ddmm(e.date)}"), callback_data=f"x:{e.row}:{e.col}")]]
-        elif e.kind == "once":   # разовий запис можна лише скасувати
-            rows = [[Btn(T.BTN_CANCEL.format(short=short(e)), callback_data=f"x:{e.row}:{e.col}")]]
-        else:   # постійний - заміна на одну дату або виписатися назовсім
-            rows = [[Btn(T.BTN_REPLACE.format(short=short(e)), callback_data=f"w:{e.row}:{e.col}")],
-                    [Btn(T.BTN_UNSUB.format(short=short(e)), callback_data=f"x:{e.row}:{e.col}")]]
-        d = soon_date(e, m["name"])
-        if d:   # сьогодні чи завтра: не вийду через погоду (або передумав)
-            back = (e.row, e.col, d) in wx_out(ctx)
-            rows.append([Btn((T.BTN_WX_BACK if back else T.BTN_WX_OUT).format(date=f"{ddmm(d)} {e.slot.start}"),
-                             callback_data=f"{'G' if back else 'g'}:{e.row}:{e.col}:{d:%Y%m%d}")])
-        return rows
-    kb = [row for e in mine for row in buttons(e)]
-    for e in mine:   # передумали - вийду сам
-        if same_person(e.name, m["name"]):
-            dates = searching(e) + ([e.date] if e.kind == "replaced" else [])
-            kb += [[Btn(T.BTN_WITHDRAW.format(date=ddmm(d)), callback_data=f"u:{e.row}:{e.col}:{d:%Y%m%d}")]
-                   for d in dates]
-    await fresh(ctx, await update.effective_chat.send_message(T.MINE.format(items=items), reply_markup=Kb(kb)))
+        return T.MINE_NONE, Kb([[Btn(T.BTN_SIGNUP, callback_data="signup")]])
+    def button(e):
+        if not same_person(e.name, m["name"]):   # я когось замінюю - одразу питаємо, чи відмовитись
+            return Btn(T.ITEM_BTN_SUB.format(short=f"{short(e)} {ddmm(e.date)}"), callback_data=f"x:{e.row}:{e.col}")
+        if e.kind == "once":   # разовий запис можна лише скасувати - одразу питаємо
+            return Btn(T.ITEM_BTN_ONCE.format(short=short(e)), callback_data=f"x:{e.row}:{e.col}")
+        return Btn(T.ITEM_BTN_WEEKLY.format(short=short(e)), callback_data=f"e:{e.row}:{e.col}")
+    items = "\n".join("• " + status(ctx, e, m["name"]) for e in mine)
+    return T.MINE.format(items=items), Kb([[button(e)] for e in mine])
+
+
+async def show_mine(update, ctx, m):
+    text, kb = mine_view(ctx, m)
+    await fresh(ctx, await update.effective_chat.send_message(text, reply_markup=kb))
+
+
+def entry_view(ctx, e, me):
+    """Постійний запис: не прийду один раз / більше не стоятиму, і що можна повернути назад."""
+    kb = [[Btn(T.BTN_NOT_COMING, callback_data=f"w:{e.row}:{e.col}")],
+          [Btn(T.BTN_UNSUB, callback_data=f"x:{e.row}:{e.col}")]]
+    for d in searching(ctx, e) + ([e.date] if e.kind == "replaced" else []):   # передумав - вийду сам
+        kb.append([Btn(T.BTN_WITHDRAW.format(date=ddmm(d)), callback_data=f"u:{e.row}:{e.col}:{d:%Y%m%d}")])
+    for d in outs(ctx, e):   # передумав - все ж вийду в погоду
+        kb.append([Btn(T.BTN_WX_BACK.format(date=f"{ddmm(d)} {e.slot.start}"),
+                       callback_data=f"G:{e.row}:{e.col}:{d:%Y%m%d}")])
+    kb.append([Btn(T.BTN_BACK, callback_data="mine")])
+    return T.ENTRY.format(item=status(ctx, e, me)), Kb(kb)
 
 
 async def show_admin(update, ctx, m):
@@ -586,8 +589,9 @@ async def today_signup(update: Update, ctx, a, freed=False):
                 return await q.edit_message_text(text, reply_markup=kb)
             people = g.people_on(d, s)
             need = MIN_PEOPLE - len(people)
-            await q.edit_message_text(*((T.FREED.format(n=need, **args), q.message.reply_markup) if need > 0 else
-                                        (T.FREED_DONE.format(names=", ".join(people), **args), None)))
+            text, kb = ((T.FREED.format(n=need, **args), q.message.reply_markup) if need > 0 else
+                        (T.FREED_DONE.format(names=", ".join(people), **args), None))
+            await q.edit_message_text(text, reply_markup=kb)
     if any(same_person(p, m["name"]) for p in grid.people_on(d, s)):
         return await q.answer(T.ALREADY, show_alert=True)
     if freed and len(grid.people_on(d, s)) >= MIN_PEOPLE:
@@ -761,10 +765,11 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 return await q.edit_message_text(T.REPLACE_BUSY.format(date=ddmm(e.date)))
             if e.kind == "once":   # разовий запис лише скасовують
                 return await q.edit_message_text(T.STALE)
+            own = same_person(e.name, name)   # власник: далі спитаємо, чи шукати заміну; відповідальний - одразу запит
             dates = next_dates(e.weekday, e.slot)
-            kb = [[Btn(f"{T.DAYS[d.weekday()]} {ddmm(d)}", callback_data=f"q:{e.row}:{e.col}:{d:%Y%m%d}")]
-                  for d in dates]
-            text = T.PICK_REPLACE_DATE.format(day=T.DAYS_FULL[e.weekday], slot=e.slot.label)
+            kb = [[Btn(f"{T.DAYS[d.weekday()]} {ddmm(d)}", callback_data=f"{'k' if own else 'q'}:{e.row}:{e.col}:{d:%Y%m%d}")]
+                  for d in dates] + ([[Btn(T.BTN_BACK, callback_data=f"e:{e.row}:{e.col}")]] if own else [])
+            text = (T.PICK_NOT_COMING_DATE if own else T.PICK_REPLACE_DATE).format(day=T.DAYS_FULL[e.weekday], slot=e.slot.label)
             return await q.edit_message_text(text, reply_markup=Kb(kb))
         d = datetime.strptime(a[2], "%Y%m%d").date()
         if e.person_on(d) != e.name:
@@ -774,6 +779,29 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             store.log(uid, name, f"запит на заміну: {e.name}, {ddmm(d)} {e.slot.label}")
         posted_text = T.REPLACE_POSTED if same_person(e.name, name) else T.REPLACE_POSTED_ADMIN
         return await q.edit_message_text(posted_text if ok else T.REPLACE_DUP)
+
+    if kind == "k":   # не прийду в дату: шукати заміну чи ні (через погоду - лише сьогодні й завтра)
+        e, d = grid.entry_at(int(a[0]), int(a[1])), datetime.strptime(a[2], "%Y%m%d").date()
+        if not e or not same_person(e.name, name) or e.person_on(d) != e.name or ended(d, e.slot):
+            return await q.edit_message_text(T.STALE)
+        ds = f"{e.row}:{e.col}:{d:%Y%m%d}"
+        kb = [[Btn(T.BTN_SEARCH, callback_data=f"q:{ds}")]]
+        if (d - today()).days in (0, 1):
+            kb.append([Btn(T.BTN_NO_SEARCH, callback_data=f"g:{ds}")])
+        kb.append([Btn(T.BTN_BACK, callback_data=f"w:{e.row}:{e.col}")])
+        return await q.edit_message_text(T.ASK_SEARCH.format(day=T.DAYS_FULL[d.weekday()], date=ddmm(d), slot=e.slot.label),
+                                         reply_markup=Kb(kb))
+
+    if kind == "e":   # постійний запис: що робимо
+        e = grid.entry_at(int(a[0]), int(a[1]))
+        if not e or not same_person(e.name, name) or e.kind == "once":
+            return await q.edit_message_text(T.STALE)
+        text, kb = entry_view(ctx, e, name)
+        return await q.edit_message_text(text, reply_markup=kb)
+
+    if kind == "mine":
+        text, kb = mine_view(ctx, m)
+        return await q.edit_message_text(text, reply_markup=kb)
 
     if kind == "no":
         return await q.edit_message_text(T.KEPT)
@@ -788,7 +816,8 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             await show_settings(update, ctx, store.member(uid))
             return await q.message.reply_text(T.LANG_CHANGED, reply_markup=menu(await is_admin(ctx.bot, uid)))
         if a[0] == "time":   # вибір часу нагадування
-            return await q.edit_message_text(*remind_picker(m))
+            text, kb = remind_picker(m)
+            return await q.edit_message_text(text, reply_markup=kb)
         if a[0] == "t":   # натиснули час: увімкнути його (замість іншого в цьому ряду) або вимкнути
             o, cur = (int(a[1]), f"{a[2][:2]}:{a[2][2:]}"), remind_of(m)
             cur = cur - {o} if o in cur else {x for x in cur if x[0] != o[0]} | {o}
@@ -797,7 +826,8 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 store.set_notify(uid, False)
                 return await show_settings(update, ctx, store.member(uid))
             store.set_remind(uid, remind_value(cur))
-            return await q.edit_message_text(*remind_picker(store.member(uid)))
+            text, kb = remind_picker(store.member(uid))
+            return await q.edit_message_text(text, reply_markup=kb)
         if a[0] == "back":
             return await show_settings(update, ctx, m)
         store.set_notify(uid, a[1] == "1")
@@ -819,7 +849,8 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 c["time"] = f"{a[1][:2]}:{a[1][2:]}"
             store.log(uid, name, f"пост «Сьогодні»: {','.join(T.DAYS[w] for w in c['days']) or 'вимкнено'} о {c['time']}")
         if a[0] in ("tc", "td", "tt"):
-            return await q.edit_message_text(*today_panel(ctx))
+            text, kb = today_panel(ctx)
+            return await q.edit_message_text(text, reply_markup=kb)
         if a[0] == "menu":
             return await q.edit_message_text(T.ADMIN, reply_markup=admin_kb())
         if a[0] == "repl":
