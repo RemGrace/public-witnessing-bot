@@ -10,8 +10,9 @@ Interface languages: Ukrainian and Russian. Each member picks a language in sett
 - Schedule as an image: a snapshot of the sheet itself (PDF export of the grid range, rasterized with PyMuPDF), with a list of hours in the next 7 days that still need people. If the export fails, a drawn image is used.
 - Sign-up for a weekly shift or for a single date. Cancel with a confirmation step. Change your name: the bot updates all of your cells.
 - Replacements: "can't come" posts a request to the group topic with a "Можу замінити" button and DMs members with notifications on; the first volunteer is written into the sheet.
-- Group posts: weekly schedule image, a morning "today" post when hours are short of people (with "I can" buttons), a polite auto-reply in the replacements topic.
-- Reminders the day before, with a "can't come" button.
+- Group posts: weekly schedule image, a morning "today" post when hours are short of people (with "I can" buttons), a "place freed" post when someone cancels for today or tomorrow and the hour is short, a polite auto-reply in the replacements topic.
+- Reminders the evening before and/or the morning of the shift, with "can't come" and "not coming because of the weather" buttons.
+- Weather (optional, `WEATHER=lat,lon`, Open-Meteo, no key): rain, snow or extreme heat in the forecast is shown next to the hour; on such hours the bot does not call for people. "Not coming because of the weather" keeps the person in the schedule, tells the group, and no replacement is searched. Whether to come is up to each person.
 - Coordinator menu for group admins: post now, replace on behalf of a member, cleanup.
 - Nightly cleanup: one-time entries with past dates are erased, past replacements are reverted.
 - Every change is logged to the `Журнал` tab.

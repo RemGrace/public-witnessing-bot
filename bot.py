@@ -32,6 +32,7 @@ from telegram.ext import (Application, CallbackQueryHandler, CommandHandler, Con
 from texts import LANG, TEXTS, T, both, lang  # noqa: E402
 from render import render  # noqa: E402
 from sheet import TZ, Entry, Store, name_key, same_person, today, with_sub  # noqa: E402
+import weather as wx  # noqa: E402
 
 GROUP_ID = int(os.environ["GROUP_ID"])
 MIN_PEOPLE = int(os.environ.get("MIN_PEOPLE", 2))
@@ -42,6 +43,8 @@ SCHEDULE_POST = os.environ.get("SCHEDULE_POST", "")      # "mon,thu 18:00"; по
 TODAY_POST = os.environ.get("TODAY_POST", "")            # "09:00"
 REMIND_TIME = os.environ.get("REMIND_TIME", "")          # "19:00"
 AUTO_REPLY = os.environ.get("AUTO_REPLY", "1") == "1"
+WEATHER = os.environ.get("WEATHER", "")                  # "48.62,22.29" - місто стенду; порожньо - без прогнозу
+TZ_NAME = os.environ.get("TZ_NAME", "Europe/Kyiv")
 GROUP_LANG = os.environ.get("GROUP_LANG", "uk")              # мова повідомлень у групі: uk | ru
 SHEET_URL = f"https://docs.google.com/spreadsheets/d/{os.environ['SHEET_ID']}/edit"
 NAME_RE = re.compile(r"[^\W\d_]+(?:[ '\-ʼ’][^\W\d_]+){1,3}")
@@ -168,6 +171,31 @@ def next_dates(weekday, slot, n=4):
     if first == now.date() and now.strftime("%H:%M") >= slot.end:
         first += timedelta(7)
     return [first + timedelta(7 * i) for i in range(n)]
+
+
+def wx_kind(d, slot) -> str:
+    """"rain" / "heat" / "" за прогнозом на дату й годину. Лише показуємо: виходити чи ні, кожен вирішує сам."""
+    return wx.kind(wx.fetch(WEATHER, TZ_NAME), d, slot.start, slot.end)
+
+
+def wx_out(ctx) -> dict:
+    """(row, col, date) -> {"name", "mid", "html"}: хто не вийде через погоду. Лишається в розкладі, заміну не шукаємо."""
+    return ctx.bot_data.setdefault("wx_out", {})
+
+
+def wx_names(ctx, d) -> list:
+    return [v["name"] for k, v in wx_out(ctx).items() if k[2] == d]
+
+
+def soon_date(e, name):
+    """Найближча дата, коли людина стоїть у цій клітинці, якщо це сьогодні чи завтра (для «🌦 Не вийду»)."""
+    if e.kind == "once" or (e.kind == "replaced" and not same_person(e.name, name)):
+        d = e.date
+    else:
+        d = next_dates(e.weekday, e.slot, 1)[0]
+        if e.kind == "replaced" and e.date == d:   # цього дня мене вже замінюють
+            return None
+    return d if d and (d - today()).days in (0, 1) and not ended(d, e.slot) else None
 
 
 def days_kb(grid, prefix="d"):
@@ -326,18 +354,27 @@ async def show_mine(update, ctx, m):
     def searching(e):   # дати, на які людина просила заміну і її ще не знайшли
         return sorted(k[2] for k, v in requests(ctx).items()
                       if k[:2] == (e.row, e.col) and v["state"] == "open" and not ended(k[2], e.slot))
+    def outs(e):   # дати, коли людина не вийде через погоду
+        return sorted(k[2] for k in wx_out(ctx) if k[:2] == (e.row, e.col))
     items = "\n".join("• " + describe(e, m["name"]) + (T.SEARCHING.format(dates=", ".join(map(ddmm, searching(e))))
                                                          if same_person(e.name, m["name"]) and searching(e) else "")
+                      + "".join(T.WX_OUT_MINE.format(date=ddmm(d)) for d in outs(e))
                        for e in mine)
-    def buttons(e):
-        cancel = Btn(T.BTN_CANCEL.format(short=short(e)), callback_data=f"x:{e.row}:{e.col}")
+    def buttons(e):   # кожна дія - окремим рядком: так на телефоні видно, до якого запису кнопка
         if not same_person(e.name, m["name"]):   # я когось замінюю - можу відмовитись
-            return [Btn(T.BTN_CANCEL.format(short=f"{short(e)} {ddmm(e.date)}"), callback_data=f"x:{e.row}:{e.col}")]
-        # разовий запис можна лише скасувати; постійний - заміна на дату або виписатися зовсім
-        return [cancel] if e.kind == "once" else [
-            Btn(T.BTN_REPLACE.format(short=short(e)), callback_data=f"w:{e.row}:{e.col}"),
-            Btn(T.BTN_UNSUB, callback_data=f"x:{e.row}:{e.col}")]
-    kb = [buttons(e) for e in mine]
+            rows = [[Btn(T.BTN_CANCEL.format(short=f"{short(e)} {ddmm(e.date)}"), callback_data=f"x:{e.row}:{e.col}")]]
+        elif e.kind == "once":   # разовий запис можна лише скасувати
+            rows = [[Btn(T.BTN_CANCEL.format(short=short(e)), callback_data=f"x:{e.row}:{e.col}")]]
+        else:   # постійний - заміна на одну дату або виписатися назовсім
+            rows = [[Btn(T.BTN_REPLACE.format(short=short(e)), callback_data=f"w:{e.row}:{e.col}")],
+                    [Btn(T.BTN_UNSUB.format(short=short(e)), callback_data=f"x:{e.row}:{e.col}")]]
+        d = soon_date(e, m["name"])
+        if d:   # сьогодні чи завтра: не вийду через погоду (або передумав)
+            back = (e.row, e.col, d) in wx_out(ctx)
+            rows.append([Btn((T.BTN_WX_BACK if back else T.BTN_WX_OUT).format(date=f"{ddmm(d)} {e.slot.start}"),
+                             callback_data=f"{'G' if back else 'g'}:{e.row}:{e.col}:{d:%Y%m%d}")])
+        return rows
+    kb = [row for e in mine for row in buttons(e)]
     for e in mine:   # передумали - вийду сам
         if same_person(e.name, m["name"]):
             dates = searching(e) + ([e.date] if e.kind == "replaced" else [])
@@ -469,15 +506,23 @@ async def can_replace(update: Update, ctx, a):
 
 # ---------- «сьогодні» ----------
 
-def today_message(grid, d):
-    lines, kb = [], []
+def today_message(grid, d, out=()):
+    """out - хто не вийде через погоду: показуємо поруч з іменем, людей на цю годину не шукаємо."""
+    lines, kb, icons, low = [], [], set(), False
     for s in grid.slots:
         if ended(d, s):
             continue
         people = grid.people_on(d, s)
         need = MIN_PEOPLE - len(people)
-        names = ", ".join(people) or T.NOBODY
-        if need > 0:
+        names = ", ".join(p + (T.WX_OUT_TODAY if any(same_person(p, o) for o in out) else "")
+                          for p in people) or T.NOBODY
+        w = wx_kind(d, s)
+        if w:   # за прогнозом дощ чи спека: лише показуємо, нікого не кличемо
+            icons.add(w)
+            lines.append(T.TODAY_LINE_WX.format(icon=T.WX[w], slot=s.label, people=names))
+            low = low or need > 0
+        elif need > 0:
+            low = True
             lines.append(T.TODAY_LINE_LOW.format(slot=s.label, people=names, n=need))
             if grid.free_cells(d.weekday(), s):
                 kb.append([Btn(T.BTN_TODAY.format(slot=s.label), callback_data=f"t:{d:%Y%m%d}:{s.key}")])
@@ -485,8 +530,11 @@ def today_message(grid, d):
             lines.append(T.TODAY_LINE_OK.format(slot=s.label, people=names))
     if not lines:
         return None, None, False
-    text =T.TODAY_POST.format(day=T.DAYS_FULL[d.weekday()], date=ddmm(d), items="\n".join(lines))
-    return text + (T.TODAY_FOOTER if kb else T.TODAY_ALL_GOOD), Kb(kb) if kb else None, bool(kb)
+    text = T.TODAY_POST.format(day=T.DAYS_FULL[d.weekday()], date=ddmm(d), items="\n".join(lines))
+    text += T.TODAY_FOOTER if kb else "" if low else T.TODAY_ALL_GOOD
+    if icons:
+        text += "\n\n" + "\n".join(T.WX_LEGEND[w] for w in sorted(icons))
+    return text, Kb(kb) if kb else None, bool(kb)
 
 
 async def post_today(ctx, force=False):
@@ -495,12 +543,31 @@ async def post_today(ctx, force=False):
     if d.weekday() not in grid.days.values():
         return None
     with lang(GROUP_LANG):
-        text, kb, needed = today_message(grid, d)
+        text, kb, needed = today_message(grid, d, wx_names(ctx, d))
         if text and (needed or force):
             return await to_group(ctx.bot, TOPIC_TODAY, text, kb)
 
 
-async def today_signup(update: Update, ctx, a):
+async def post_freed(ctx, e):
+    """Запис скасували на сьогодні чи завтра і на цю годину бракує людей: кажемо в групі.
+    За прогнозом дощ чи спека - мовчимо: тоді часто не виходять, і кликати інших не треба."""
+    if e.kind == "replaced":   # клітинка лишається за тим, хто замінює
+        return
+    d = e.date if e.kind == "once" else next_dates(e.weekday, e.slot, 1)[0]
+    if (d - today()).days not in (0, 1) or ended(d, e.slot) or wx_kind(d, e.slot):
+        return
+    grid = store.grid(today())
+    need = MIN_PEOPLE - len(grid.people_on(d, e.slot))
+    if need <= 0 or not grid.free_cells(d.weekday(), e.slot):
+        return
+    with lang(GROUP_LANG):
+        kb = Kb([[Btn(T.BTN_TODAY.format(slot=e.slot.label), callback_data=f"f:{d:%Y%m%d}:{e.slot.key}")]])
+        await to_group(ctx.bot, TOPIC_REPLACE, T.FREED.format(
+            day=T.DAYS_FULL[d.weekday()], date=ddmm(d), slot=e.slot.label, n=need), kb)
+
+
+async def today_signup(update: Update, ctx, a, freed=False):
+    """«Можу» під постом «Сьогодні» (лише сьогодні) або під «Звільнилось місце» (сьогодні чи завтра)."""
     q = update.callback_query
     m = store.member(q.from_user.id)
     set_lang(q.from_user, m, ctx)
@@ -509,21 +576,32 @@ async def today_signup(update: Update, ctx, a):
     d = datetime.strptime(a[0], "%Y%m%d").date()
     grid = store.grid(today())
     s = grid.slot_by_key(a[1])
-    if d != today() or not s or ended(d, s):
+    if (d - today()).days not in ((0, 1) if freed else (0,)) or not s or ended(d, s):
         return await q.answer(T.STALE, show_alert=True)
+    args = dict(day=T.DAYS_FULL[d.weekday()], date=ddmm(d), slot=s.label)
+    async def refresh(g):   # оновити повідомлення в групі
+        with lang(GROUP_LANG):
+            if not freed:
+                text, kb, _ = today_message(g, d, wx_names(ctx, d))
+                return await q.edit_message_text(text, reply_markup=kb)
+            people = g.people_on(d, s)
+            need = MIN_PEOPLE - len(people)
+            await q.edit_message_text(*((T.FREED.format(n=need, **args), q.message.reply_markup) if need > 0 else
+                                        (T.FREED_DONE.format(names=", ".join(people), **args), None)))
     if any(same_person(p, m["name"]) for p in grid.people_on(d, s)):
         return await q.answer(T.ALREADY, show_alert=True)
+    if freed and len(grid.people_on(d, s)) >= MIN_PEOPLE:
+        await q.answer(T.FREED_ENOUGH, show_alert=True)
+        return await refresh(grid)
     if asked_replacement(grid, d.weekday(), s, d, m["name"]):
         return await q.answer(T.ASKED_REPLACE, show_alert=True)
     free = grid.free_cells(d.weekday(), s)
     if not free:
         return await q.answer(T.FULL, show_alert=True)
     store.write([(*free[0], f"{m['name']} {ddmm(d)}")])
-    store.log(m["tg_id"], m["name"], f"запис на сьогодні: {s.label}")
-    await q.answer(T.TODAY_DONE.format(slot=s.label), show_alert=True)
-    with lang(GROUP_LANG):
-        text, kb, _ = today_message(store.grid(d), d)
-        await q.edit_message_text(text, reply_markup=kb)
+    store.log(m["tg_id"], m["name"], f"запис на {ddmm(d)}: {s.label}")
+    await q.answer(T.SIGNED_ON.format(**args) if freed else T.TODAY_DONE.format(slot=s.label), show_alert=True)
+    await refresh(store.grid(today()))
 
 
 # ---------- кнопки під повідомленнями ----------
@@ -539,8 +617,8 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return await q.edit_message_text(T.ASK_NAME, reply_markup=lang_kb())
     if kind == "r":
         return await can_replace(update, ctx, a)
-    if kind == "t":
-        return await today_signup(update, ctx, a)
+    if kind in ("t", "f"):
+        return await today_signup(update, ctx, a, freed=kind == "f")
     await q.answer()
     m = store.member(q.from_user.id)
     set_lang(q.from_user, m, ctx)
@@ -604,6 +682,7 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         if as_sub:   # відмова від заміни: клітинка знову постійного учасника, запит - знову в групу
             store.write([(e.row, e.col, e.name)])
             store.log(uid, name, "відмова від заміни: " + item)
+            wx_out(ctx).pop((e.row, e.col, e.date), None)
             await q.edit_message_text(T.SUB_CANCELLED.format(item=item))
             owner = next((x for x in store.members() if same_person(x["name"], e.name)), None)
             old = requests(ctx).pop((e.row, e.col, e.date), None)
@@ -621,7 +700,32 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         store.write([(e.row, e.col, f"{e.sub} {ddmm(e.date)}" if e.kind == "replaced" else "")])
         store.log(uid, name, "скасування: " + item)
         await close_requests(ctx, e.row, e.col)
-        return await q.edit_message_text(T.CANCELLED.format(item=item))
+        for k in [k for k in wx_out(ctx) if k[:2] == (e.row, e.col)]:   # людини в клітинці вже немає
+            wx_out(ctx).pop(k)
+        await q.edit_message_text(T.CANCELLED.format(item=item))
+        return await post_freed(ctx, e)
+
+    if kind in ("g", "G"):   # не вийду через погоду / все ж вийду: людина лишається в розкладі, заміну не шукаємо
+        e, d = grid.entry_at(int(a[0]), int(a[1])), datetime.strptime(a[2], "%Y%m%d").date()
+        if not e or not same_person(e.person_on(d) or "", name) or ended(d, e.slot):
+            return await q.edit_message_text(T.STALE)
+        key = (e.row, e.col, d)
+        args = dict(day=T.DAYS_FULL[d.weekday()], date=ddmm(d), slot=e.slot.label, name=name)
+        if kind == "g":
+            if key not in wx_out(ctx):
+                with lang(GROUP_LANG):
+                    gm = await to_group(ctx.bot, TOPIC_REPLACE, T.WX_OUT_GROUP.format(**args))
+                wx_out(ctx)[key] = {"name": name, "mid": gm.message_id, "html": gm.text_html}
+                store.log(uid, name, f"не вийде через погоду: {ddmm(d)} {e.slot.label}")
+            back = Btn(T.BTN_WX_BACK.format(date=f"{ddmm(d)} {e.slot.start}"), callback_data=f"G:{e.row}:{e.col}:{d:%Y%m%d}")
+            return await q.edit_message_text(T.WX_OUT_DONE.format(**args), reply_markup=Kb([[back]]))
+        r = wx_out(ctx).pop(key, None)
+        if r:
+            with lang(GROUP_LANG), suppress(TelegramError):
+                await ctx.bot.edit_message_text(f"<s>{r['html']}</s>\n\n{T.WX_BACK_MARK}", chat_id=GROUP_ID,
+                                                message_id=r["mid"])
+            store.log(uid, name, f"все ж вийде: {ddmm(d)} {e.slot.label}")
+        return await q.edit_message_text(T.WX_BACK_DONE.format(**args))
 
     if kind == "u":   # власник передумав: вийде сам, заміна не потрібна
         e, d = grid.entry_at(int(a[0]), int(a[1])), datetime.strptime(a[2], "%Y%m%d").date()
@@ -776,13 +880,17 @@ async def remind_job(ctx):
         for e in grid.entries(d.weekday(), s):
             person = e.person_on(d)
             m = next((m for m in members if person and same_person(m["name"], person)), None)
-            if m:
+            if m and (e.row, e.col, d) not in wx_out(ctx):   # хто вже сказав «не вийду через погоду» - не нагадуємо
                 with lang(mlang(m)):
                     # разовий - просто скасування, постійний - пошук заміни
                     data = f"x:{e.row}:{e.col}" if e.kind == "once" else f"q:{e.row}:{e.col}:{d:%Y%m%d}"
-                    kb = Kb([[Btn(T.BTN_CANT_COME, callback_data=data)]]) if person == e.name else None
+                    rows = [[Btn(T.BTN_CANT_COME, callback_data=data)]] if person == e.name else []
+                    rows.append([Btn(T.BTN_WX_OUT.format(date=f"{ddmm(d)} {s.start}"),
+                                     callback_data=f"g:{e.row}:{e.col}:{d:%Y%m%d}")])
+                    w = wx_kind(d, s)   # прогноз - лише для відома
                     await dm(ctx.bot, m["tg_id"], T.REMINDER.format(rel=T.REL[opt[0]], day=T.DAYS_FULL[d.weekday()], date=ddmm(d),
-                                                                    slot=s.label), kb)
+                                                                    slot=s.label) + (f"\n{T.WX_LEGEND[w]}" if w else ""),
+                             Kb(rows))
 
 
 # ---------- очищення ----------
@@ -797,6 +905,8 @@ def cleanup() -> int:
 
 async def cleanup_job(ctx):
     cleanup()
+    for k in [k for k in wx_out(ctx) if k[2] < today()]:   # «не вийду через погоду» за минулі дні
+        wx_out(ctx).pop(k)
 
 
 async def schedule_job(ctx):
