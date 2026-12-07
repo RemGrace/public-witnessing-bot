@@ -377,7 +377,7 @@ def entry_view(ctx, e, me):
     """Постійний запис: не прийду один раз / більше не стоятиму, і що можна повернути назад."""
     kb = [[Btn(T.BTN_NOT_COMING, callback_data=f"w:{e.row}:{e.col}")],
           [Btn(T.BTN_UNSUB, callback_data=f"x:{e.row}:{e.col}")]]
-    for d in searching(ctx, e) + ([e.date] if e.kind == "replaced" else []):   # передумав - вийду сам
+    for d in searching(ctx, e):   # передумав, поки заміну ніхто не взяв - вийду сам
         kb.append([Btn(T.BTN_WITHDRAW.format(date=ddmm(d)), callback_data=f"u:{e.row}:{e.col}:{d:%Y%m%d}")])
     for d in outs(ctx, e):   # передумав - все ж вийду в погоду
         kb.append([Btn(T.BTN_WX_BACK.format(date=f"{ddmm(d)} {e.slot.start}"),
@@ -736,23 +736,16 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         if not e or not same_person(e.name, name) or ended(d, e.slot):
             return await q.edit_message_text(T.STALE)
         key = (e.row, e.col, d)
-        r = requests(ctx).pop(key, None)
         args = dict(day=T.DAYS_FULL[e.weekday], date=ddmm(d), slot=e.slot.label, name=e.name)
-        if e.kind == "replaced" and e.date == d:   # заміну вже знайшли - повертаємо клітинку і кажемо їй
-            store.write([(e.row, e.col, e.name)])
-            if r:
-                with suppress(TelegramError):
-                    await ctx.bot.delete_message(GROUP_ID, r["mid"])
-            subm = next((x for x in store.members() if same_person(x["name"], e.sub)), None)
-            if subm:
-                with lang(mlang(subm)):
-                    await dm(ctx.bot, subm["tg_id"], T.WITHDRAWN_SUB.format(**args))
-        elif r and r["state"] == "open":
-            with lang(GROUP_LANG), suppress(TelegramError):
-                await ctx.bot.edit_message_text(f"<s>{r['html']}</s>\n\n{T.REPLACE_WITHDRAWN_MARK}",
-                                                chat_id=GROUP_ID, message_id=r["mid"], reply_markup=None)
-        else:
+        if e.kind == "replaced" and e.date == d:   # заміну вже взяли: не забираємо, людина вже підлаштувала плани
+            return await q.edit_message_text(T.WITHDRAW_TAKEN.format(sub=e.sub, **args))
+        r = requests(ctx).get(key)
+        if not (r and r["state"] == "open"):
             return await q.edit_message_text(T.STALE)
+        requests(ctx).pop(key)
+        with lang(GROUP_LANG), suppress(TelegramError):
+            await ctx.bot.edit_message_text(f"<s>{r['html']}</s>\n\n{T.REPLACE_WITHDRAWN_MARK}",
+                                            chat_id=GROUP_ID, message_id=r["mid"], reply_markup=None)
         store.log(uid, name, f"скасував запит на заміну, вийде сам: {ddmm(d)} {e.slot.label}")
         return await q.edit_message_text(T.WITHDRAWN.format(**args))
 
