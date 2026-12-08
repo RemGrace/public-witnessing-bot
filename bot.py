@@ -717,8 +717,9 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         args = dict(day=T.DAYS_FULL[d.weekday()], date=ddmm(d), slot=e.slot.label, name=name)
         if kind == "g":
             if key not in wx_out(ctx):
-                with lang(GROUP_LANG):
-                    gm = await to_group(ctx.bot, TOPIC_REPLACE, T.WX_OUT_GROUP.format(**args))
+                with lang(GROUP_LANG):   # день - мовою групи, не того, хто натиснув
+                    gm = await to_group(ctx.bot, TOPIC_REPLACE,
+                                        T.WX_OUT_GROUP.format(**{**args, "day": T.DAYS_FULL[d.weekday()]}))
                 wx_out(ctx)[key] = {"name": name, "mid": gm.message_id, "html": gm.text_html}
                 store.log(uid, name, f"не вийде через погоду: {ddmm(d)} {e.slot.label}")
             back = Btn(T.BTN_WX_BACK.format(date=f"{ddmm(d)} {e.slot.start}"), callback_data=f"G:{e.row}:{e.col}:{d:%Y%m%d}")
