@@ -31,7 +31,7 @@ from telegram.ext import (Application, CallbackQueryHandler, CommandHandler, Con
 
 from texts import LANG, TEXTS, T, both, lang  # noqa: E402
 from render import render  # noqa: E402
-from sheet import TZ, Entry, Store, name_key, same_person, today, with_sub  # noqa: E402
+from sheet import TZ, Entry, SheetChanged, Store, name_key, same_person, today, with_sub  # noqa: E402
 import weather as wx  # noqa: E402
 
 GROUP_ID = int(os.environ["GROUP_ID"])
@@ -52,7 +52,7 @@ ASK_RE = re.compile(r"замін|замен|напарник|хто може|к�
 DOW = dict(sun=0, mon=1, tue=2, wed=3, thu=4, fri=5, sat=6)   # так рахує PTB: 0 = неділя
 
 log = logging.getLogger("bot")
-# ponytail: gspread синхронний і блокує цикл ~0.5 с на запит; asyncio.to_thread, якщо людей стане сотні одночасно
+# ponytail: читання - з копії в пам'яті (мить), запис у Google синхронний ~0.4 с; asyncio.to_thread, якщо людей стане сотні одночасно
 store = Store(os.environ["GOOGLE_CREDENTIALS"], os.environ["SHEET_ID"], os.environ.get("GRID_SHEET", "NEW"))
 
 
@@ -944,12 +944,29 @@ async def today_job(ctx):
         await post_today(ctx)
 
 
+async def refresh_job(ctx):
+    try:   # у потоці: поки чекаємо Google, бот і далі відповідає на кнопки
+        await asyncio.to_thread(store.refresh)
+    except Exception as e:   # Google тимчасово не відповідає - лишається попередня копія
+        log.warning("Оновлення копії таблиці не вдалося: %s", e)
+
+
 async def on_error(update, ctx: ContextTypes.DEFAULT_TYPE):
-    if isinstance(ctx.error, BadRequest) and "not modified" in str(ctx.error):
-        return   # повторне натискання тієї ж кнопки - нічого не змінилось, не помилка
-    log.exception("Помилка", exc_info=ctx.error)
-    if isinstance(update, Update) and update.effective_chat and update.effective_chat.type == "private":
-        await update.effective_chat.send_message(T.ERROR)
+    err = ctx.error
+    if isinstance(err, BadRequest) and any(s in str(err) for s in ("not modified", "too old")):
+        return   # повторне натискання тієї ж кнопки або запізніла відповідь - не помилка
+    if isinstance(err, SheetChanged):
+        text = T.SHEET_CHANGED   # клітинку щойно поправили вручну - нічого не затерли
+    else:
+        text = T.ERROR
+        log.exception("Помилка", exc_info=err)
+    if not isinstance(update, Update):
+        return
+    if update.callback_query:   # кнопка не «крутиться»: людина бачить, що сталося, і в групі теж
+        with suppress(TelegramError):
+            return await update.callback_query.answer(text, show_alert=True)
+    if update.effective_chat and update.effective_chat.type == "private":   # на кнопку вже відповіли
+        await update.effective_chat.send_message(text)
 
 
 async def post_init(app):
@@ -983,6 +1000,7 @@ def main():
     app.add_handler(CallbackQueryHandler(on_button))
     app.add_error_handler(on_error)
     jq = app.job_queue
+    jq.run_repeating(refresh_job, 15, first=15)   # копія таблиці свіжа: ручні правки видно за ~15 с
     jq.run_daily(cleanup_job, hhmm("00:05"))
     if SCHEDULE_POST:
         days, at = SCHEDULE_POST.split()

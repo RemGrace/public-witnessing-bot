@@ -10,11 +10,16 @@
 """
 
 from __future__ import annotations
+import logging
 import os
 import re
+import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime
 from zoneinfo import ZoneInfo
+
+log = logging.getLogger("sheet")
 
 DAY_PREFIXES = [("пон",), ("вів", "вто"), ("сер", "сре"), ("чет",),
                 ("п'я", "пят", "пя"), ("суб",), ("нед", "вос")]
@@ -216,13 +221,27 @@ MEMBERS_HEADER = ["tg_id", "username", "Ім'я", "Сповіщення", "За�
 LOG_HEADER = ["Час", "tg_id", "Ім'я", "Дія"]
 
 
+class SheetChanged(Exception):
+    """Клітинку щойно змінили (вручну в таблиці) - дію треба повторити з актуальним розкладом."""
+
+
 class Store:
+    """Читання - з копії в пам'яті (бот оновлює її фоном, refresh), тож кнопки не чекають Google.
+    Запис - одразу в таблицю, але спершу звіряємо клітинки зі свіжою таблицею, щоб не затерти ручну правку."""
+    MAX_AGE = 120   # копія старша (фонове оновлення не вдається) - читаємо Google напряму
+
     def __init__(self, creds_path: str, sheet_id: str, grid_title: str = "NEW"):
         import gspread
-        self.sh = gspread.service_account(filename=creds_path).open_by_key(sheet_id)
+        gc = gspread.service_account(filename=creds_path)
+        gc.set_timeout(10)   # Google часом «зависає» - не чекаємо вічно
+        self.sh = gc.open_by_key(sheet_id)
         self.ws = self.sh.worksheet(grid_title)
         self.members_ws = self._tab("Учасники", MEMBERS_HEADER)
         self.log_ws = self._tab("Журнал", LOG_HEADER)
+        self._grid = self._rows = None   # (час, ...) копії сітки й учасників
+        self._ver = 0                    # росте з кожним записом: старіша фонова копія його не перезапише
+        self._bg = ThreadPoolExecutor(1)   # журнал пишемо фоном, по черзі
+        self.refresh()
 
     def _tab(self, title, header):
         import gspread
@@ -236,16 +255,35 @@ class Store:
             ws.update([header], "A1")
         return ws
 
-    def grid(self, today: date) -> Grid:
-        values = self.ws.get_all_values()
-        meta = self.sh.fetch_sheet_metadata(params={
+    def refresh(self):
+        """Свіжа копія сітки й учасників. Бот кличе фоном кожні ~15 с; помилка Google - лишається стара."""
+        ver, at = self._ver, time.time()
+        values = _retry(self.ws.get_all_values)
+        meta = _retry(self.sh.fetch_sheet_metadata, params={
             "fields": "sheets(properties.sheetId,merges,data.rowData.values.note)",
             "ranges": f"'{self.ws.title}'"})
         sheet = next(s for s in meta["sheets"] if s["properties"]["sheetId"] == self.ws.id)
         rows = (sheet.get("data") or [{}])[0].get("rowData", [])
         notes = {(r, c): v["note"] for r, row in enumerate(rows)
                  for c, v in enumerate(row.get("values", [])) if v.get("note")}
-        return parse_grid(values, sheet.get("merges", []), today, notes)
+        members = _retry(self.members_ws.get_all_values)
+        if ver == self._ver:   # ponytail: без блокування; запис посеред оновлення - копія оновиться наступного разу
+            self._grid = (at, values, sheet.get("merges", []), notes)
+            self._rows = (at, members)
+
+    def _fresh(self):
+        if not self._grid or time.time() - self._grid[0] > self.MAX_AGE:
+            try:
+                self.refresh()
+            except Exception:
+                if not self._grid:
+                    raise
+                log.warning("Google не відповідає - працюємо з копією від %s", datetime.fromtimestamp(self._grid[0]))
+
+    def grid(self, today: date) -> Grid:
+        self._fresh()
+        _, values, merges, notes = self._grid
+        return parse_grid(values, merges, today, notes)
 
     def snapshot(self, grid: Grid) -> bytes:
         """PNG сітки точнісінько як у Google-таблиці: експорт діапазону в PDF і растеризація."""
@@ -269,57 +307,109 @@ class Store:
     def write(self, changes: list):
         """changes: [(row, col, text[, note])] 0-based. Текст - як рядок (щоб «05.12» не стало датою),
         примітка клітинки перезаписується (без note - стирається)."""
-        if changes:
-            self.sh.batch_update({"requests": [{"updateCells": {
-                "range": {"sheetId": self.ws.id, "startRowIndex": ch[0], "endRowIndex": ch[0] + 1,
-                          "startColumnIndex": ch[1], "endColumnIndex": ch[1] + 1},
-                "rows": [{"values": [{"userEnteredValue": {"stringValue": ch[2]},
-                                      "note": ch[3] if len(ch) > 3 else ""}]}],
-                "fields": "userEnteredValue,note"}} for ch in changes]})
+        if not changes:
+            return
+        self._fresh()
+        fresh, cached = _retry(self.ws.get_all_values), self._grid[1]
+        if any(_cell(fresh, r, c) != _cell(cached, r, c) for r, c, *_ in changes):
+            self._ver += 1
+            self._grid = (time.time(), fresh, *self._grid[2:])
+            raise SheetChanged
+        _retry(self.sh.batch_update, {"requests": [{"updateCells": {
+            "range": {"sheetId": self.ws.id, "startRowIndex": ch[0], "endRowIndex": ch[0] + 1,
+                      "startColumnIndex": ch[1], "endColumnIndex": ch[1] + 1},
+            "rows": [{"values": [{"userEnteredValue": {"stringValue": ch[2]},
+                                  "note": ch[3] if len(ch) > 3 else ""}]}],
+            "fields": "userEnteredValue,note"}} for ch in changes]})
+        self._ver += 1
+        for r, c, text, *note in changes:   # копію в пам'яті оновлюємо одразу
+            while len(fresh) <= r:
+                fresh.append([])
+            fresh[r] += [""] * (c + 1 - len(fresh[r]))
+            fresh[r][c] = text
+            if note and note[0]:
+                self._grid[3][(r, c)] = note[0]
+            else:
+                self._grid[3].pop((r, c), None)
+        self._grid = (time.time(), fresh, *self._grid[2:])
 
     # --- учасники ---
+    def _members(self) -> list:
+        self._fresh()
+        return self._rows[1]
+
     def member(self, tg_id: int):
-        for i, row in enumerate(self.members_ws.get_all_values()[1:], start=2):
+        for i, row in enumerate(self._members()[1:], start=2):
             if row and row[0] == str(tg_id):
-                row += [""] * (7 - len(row))
+                row = row + [""] * (7 - len(row))
                 return {"row": i, "tg_id": tg_id, "username": row[1], "name": row[2], "notify": row[3] != "ні",
                         "lang": row[5], "remind": row[6]}
         return None
 
     def members(self) -> list:
-        rows = self.members_ws.get_all_values()[1:]
         return [{"tg_id": int(r[0]), "name": r[2], "notify": r[3] != "ні", "lang": r[5], "remind": r[6]}
-                for r in (r + [""] * (7 - len(r)) for r in rows) if r[0].lstrip("-").isdigit()]
+                for r in (r + [""] * (7 - len(r)) for r in self._members()[1:]) if r[0].lstrip("-").isdigit()]
 
     def find_member(self, name: str):
         return next((m for m in self.members() if same_person(m["name"], name)), None)
 
-    def set_notify(self, tg_id: int, on: bool):
+    def _set(self, tg_id: int, col: int, *values):
+        """Клітинки учасника від стовпця col (0 = A) - у таблицю і в копію."""
         m = self.member(tg_id)
         if m:
-            self.members_ws.update([["так" if on else "ні"]], f"D{m['row']}")
+            _retry(self.members_ws.update, [list(values)], f"{'ABCDEFG'[col]}{m['row']}")
+            self._ver += 1
+            row = self._members()[m["row"] - 1]
+            row += [""] * (col + len(values) - len(row))
+            row[col:col + len(values)] = values
+
+    def set_notify(self, tg_id: int, on: bool):
+        self._set(tg_id, 3, "так" if on else "ні")
 
     def set_remind(self, tg_id: int, value: str):
-        """value: «напередодні 19:00» або «у день 08:00»."""
-        m = self.member(tg_id)
-        if m:
-            self.members_ws.update([[value]], f"G{m['row']}")
+        """value: «напередодні 19:00, у день 08:00»."""
+        self._set(tg_id, 6, value)
 
     def set_lang(self, tg_id: int, code: str):
-        m = self.member(tg_id)
-        if m:
-            self.members_ws.update([[code]], f"F{m['row']}")
+        self._set(tg_id, 5, code)
 
     def save_member(self, tg_id: int, username: str, name: str, lang: str = "uk"):
-        m = self.member(tg_id)
-        if m:
-            self.members_ws.update([[username or "", name]], f"B{m['row']}")
-        else:
-            self.members_ws.append_row([str(tg_id), username or "", name, "так", _now(), lang],
-                                       value_input_option="RAW")
+        if self.member(tg_id):
+            return self._set(tg_id, 1, username or "", name)
+        row = [str(tg_id), username or "", name, "так", _now(), lang]
+        _retry(self.members_ws.append_row, row, value_input_option="RAW")
+        self._ver += 1
+        self._members().append(row)
 
     def log(self, tg_id, name, action):
-        self.log_ws.append_row([_now(), str(tg_id), name, action], value_input_option="RAW")
+        """Журнал - фоном: дія людини не чекає на Google."""
+        row = [_now(), str(tg_id), name, action]
+        self._bg.submit(_logged, _retry, self.log_ws.append_row, row, value_input_option="RAW")
+
+
+def _cell(values, r, c) -> str:
+    return values[r][c] if r < len(values) and c < len(values[r]) else ""
+
+
+def _retry(fn, *args, **kw):
+    """Google зрідка відповідає 500 чи не відповідає - пробуємо ще раз за секунду."""
+    import gspread
+    import requests
+    try:
+        return fn(*args, **kw)
+    except (gspread.exceptions.APIError, requests.RequestException) as e:
+        code = getattr(getattr(e, "response", None), "status_code", 0) or 0
+        if isinstance(e, gspread.exceptions.APIError) and code < 500 and code != 429:
+            raise
+        time.sleep(1)
+        return fn(*args, **kw)
+
+
+def _logged(fn, *args, **kw):
+    try:
+        fn(*args, **kw)
+    except Exception:
+        log.exception("Журнал: не вдалося записати")
 
 
 TZ = ZoneInfo(os.environ.get("TZ_NAME", "Europe/Kyiv"))
