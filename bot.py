@@ -989,6 +989,7 @@ def hhmm(s):
 def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("apscheduler").setLevel(logging.WARNING)   # без рядка на кожне оновлення копії
     app = (Application.builder().token(os.environ["BOT_TOKEN"]).post_init(post_init)
            .persistence(PicklePersistence(os.environ.get("STATE_FILE", "bot_state.pickle")))
            .defaults(Defaults(parse_mode=ParseMode.HTML, tzinfo=TZ)).build())
