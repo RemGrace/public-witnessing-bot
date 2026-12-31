@@ -7,6 +7,8 @@
                                          - заміна: 12.12 стоїть інший, потім клітинка
                                            повертається до «Прізвище Ім'я»
   "Прізвище Ім'я (12.12 → Інший Ім'я)"   - те саме, написане вручну (теж читається)
+  "Прізвище Ім'я (12.12)", "... 12.12.2026" - теж разово (так пишуть вручну)
+  "Прізвище Ім'я (з 09.01)" / "(с 09.01)"  - щотижня, але починаючи з дати; після неї бот прибирає дужки
 """
 
 from __future__ import annotations
@@ -25,7 +27,9 @@ DAY_PREFIXES = [("пон",), ("вів", "вто"), ("сер", "сре"), ("че�
                 ("п'я", "пят", "пя"), ("суб",), ("нед", "вос")]
 SLOT_RE = re.compile(r"(\d{1,2})[:.](\d{2})\s*[-–—]\s*(\d{1,2})[:.](\d{2})")
 REPL_RE = re.compile(r"^(.+?)\s*\((\d{1,2})\.(\d{1,2})\s*(?:→|->|заміна:)\s*(.+?)\)\s*$", re.I)
-ONCE_RE = re.compile(r"^(.+?)\s+(\d{1,2})\.(\d{1,2})\.?$")
+_DATE = r"(\d{1,2})\.(\d{1,2})(?:\.(?:\d{4}|\d{2}))?\.?"
+SINCE_RE = re.compile(rf"^(.+?)\s*\(\s*(?:з|с|від|от)\s+{_DATE}\s*\)$", re.I)
+ONCE_RE = re.compile(rf"^(.+?)(?:\s+|\s*\(\s*){_DATE}\s*\)?$")
 NOTE_RE = re.compile(r"^\s*замість:\s*(.+?)\s*$", re.I)
 
 
@@ -35,7 +39,8 @@ def _apos(s: str) -> str:
 
 def name_key(name: str) -> frozenset:
     """«Боршош Денис» == «Денис Боршош»: порядок слів і регістр не важливі."""
-    return frozenset(_apos(name).lower().split())
+    # латинська «i» замість «і» та «ё» замість «е» - звичні описки при ручному вводі
+    return frozenset(_apos(name).lower().replace("i", "і").replace("ё", "е").split())
 
 
 def same_person(a: str, b: str) -> bool:
@@ -71,7 +76,7 @@ class Entry:
     slot: Slot
     name: str
     kind: str                  # weekly | once | replaced
-    date: date | None = None   # для once / replaced
+    date: date | None = None   # для once / replaced; у weekly - «починаючи з» (або None)
     sub: str = ""              # хто замінює (replaced)
 
     @property
@@ -80,7 +85,7 @@ class Entry:
             return f"{self.name} {self.date:%d.%m}"
         if self.kind == "replaced":   # у клітинці той, хто фактично стоїть; постійний - у примітці
             return f"{self.sub} {self.date:%d.%m}"
-        return self.name
+        return f"{self.name} (з {self.date:%d.%m})" if self.date else self.name
 
     @property
     def note(self) -> str:
@@ -96,13 +101,15 @@ class Entry:
             return self.name if self.date == d else None
         if self.kind == "replaced" and self.date == d:
             return self.sub
+        if self.kind == "weekly" and self.date and d < self.date:   # «з 09.01»: раніше ще не стоїть
+            return None
         return self.name
 
 
 def parse_cell(text: str, today: date) -> tuple:
     """-> (kind, name, date, sub)"""
-    text = " ".join(text.split())
-    for regex, kind in ((REPL_RE, "replaced"), (ONCE_RE, "once")):
+    text = " ".join(text.replace("<", "").replace(">", "").split())   # без «<»: імена йдуть у HTML-повідомлення
+    for regex, kind in ((REPL_RE, "replaced"), (SINCE_RE, "weekly"), (ONCE_RE, "once")):
         m = regex.match(text)
         if m:
             try:
@@ -122,10 +129,16 @@ class Grid:
     notes: dict = field(default_factory=dict)   # (row, col) -> примітка
 
     def col_of(self, weekday: int) -> int:
-        return next(c for c, w in self.days.items() if w == weekday)
+        col = next((c for c, w in self.days.items() if w == weekday), None)
+        if col is None:
+            raise ValueError(f"немає дня {weekday}")
+        return col
 
     def slot_by_key(self, key: str) -> Slot:
-        return next(s for s in self.slots if s.key == key)
+        s = next((s for s in self.slots if s.key == key), None)
+        if not s:   # години в таблиці змінили, а кнопка стара
+            raise ValueError(f"немає години {key}")
+        return s
 
     def entries(self, weekday=None, slot=None) -> list:
         out = []
@@ -161,7 +174,8 @@ class Grid:
                 if same_person(e.name, name) or (e.kind == "replaced" and same_person(e.sub, name))]
 
     def cleanup_changes(self) -> list:
-        """Минулі разові записи стерти, минулі заміни зняти. -> [(row, col, text)] (примітку стерти)"""
+        """Минулі разові записи стерти, минулі заміни зняти, «з дати», що настала, - просто ім'я.
+        -> [(row, col, text)] (примітку стерти)"""
         out = []
         for e in self.entries():
             if e.date and e.date < self.today:
@@ -228,7 +242,6 @@ class SheetChanged(Exception):
 class Store:
     """Читання - з копії в пам'яті (бот оновлює її фоном, refresh), тож кнопки не чекають Google.
     Запис - одразу в таблицю, але спершу звіряємо клітинки зі свіжою таблицею, щоб не затерти ручну правку."""
-    MAX_AGE = 120   # копія старша (фонове оновлення не вдається) - читаємо Google напряму
 
     def __init__(self, creds_path: str, sheet_id: str, grid_title: str = "NEW"):
         import gspread
@@ -272,13 +285,10 @@ class Store:
             self._rows = (at, members)
 
     def _fresh(self):
-        if not self._grid or time.time() - self._grid[0] > self.MAX_AGE:
-            try:
-                self.refresh()
-            except Exception:
-                if not self._grid:
-                    raise
-                log.warning("Google не відповідає - працюємо з копією від %s", datetime.fromtimestamp(self._grid[0]))
+        """Копію оновлює фонова задача бота. Якщо Google не відповідає - працюємо зі старою і не чекаємо
+        його на кожне натискання; читаємо напряму лише коли копії ще немає."""
+        if not self._grid:
+            self.refresh()
 
     def grid(self, today: date) -> Grid:
         self._fresh()
@@ -310,7 +320,8 @@ class Store:
         if not changes:
             return
         self._fresh()
-        fresh, cached = _retry(self.ws.get_all_values), self._grid[1]
+        cached = self._grid[1]   # до читання: фонове оновлення не підмінить те, з чим звіряємо
+        fresh = _retry(self.ws.get_all_values)
         if any(_cell(fresh, r, c) != _cell(cached, r, c) for r, c, *_ in changes):
             self._ver += 1
             self._grid = (time.time(), fresh, *self._grid[2:])
@@ -342,12 +353,12 @@ class Store:
         for i, row in enumerate(self._members()[1:], start=2):
             if row and row[0] == str(tg_id):
                 row = row + [""] * (7 - len(row))
-                return {"row": i, "tg_id": tg_id, "username": row[1], "name": row[2], "notify": row[3] != "ні",
+                return {"row": i, "tg_id": tg_id, "username": row[1], "name": _plain(row[2]), "notify": row[3] != "ні",
                         "lang": row[5], "remind": row[6]}
         return None
 
     def members(self) -> list:
-        return [{"tg_id": int(r[0]), "name": r[2], "notify": r[3] != "ні", "lang": r[5], "remind": r[6]}
+        return [{"tg_id": int(r[0]), "name": _plain(r[2]), "notify": r[3] != "ні", "lang": r[5], "remind": r[6]}
                 for r in (r + [""] * (7 - len(r)) for r in self._members()[1:]) if r[0].lstrip("-").isdigit()]
 
     def find_member(self, name: str):
@@ -385,6 +396,10 @@ class Store:
         """Журнал - фоном: дія людини не чекає на Google."""
         row = [_now(), str(tg_id), name, action]
         self._bg.submit(_logged, _retry, self.log_ws.append_row, row, value_input_option="RAW")
+
+
+def _plain(name: str) -> str:
+    return name.replace("<", "").replace(">", "")   # ім'я з вкладки йде в HTML-повідомлення
 
 
 def _cell(values, r, c) -> str:

@@ -1,4 +1,4 @@
-# One bot per group: /etc/stand-bot/<name>.env  ->  systemctl enable --now stand-bot@<name>
+# One bot per group: /etc/stand-bot/<name>.env, code in /opt/pwb-<name>  ->  systemctl enable --now stand-bot@<name>
 [Unit]
 Description=public-witnessing-bot (%i)
 After=network-online.target
@@ -6,12 +6,20 @@ Wants=network-online.target
 
 [Service]
 User=standbot
-WorkingDirectory=/opt/public-witnessing-bot
+WorkingDirectory=/opt/pwb-%i
 StateDirectory=stand-bot
 Environment=STATE_FILE=/var/lib/stand-bot/%i.pickle
-ExecStart=/opt/public-witnessing-bot/.venv/bin/python bot.py /etc/stand-bot/%i.env
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/opt/pwb-%i/.venv/bin/python bot.py /etc/stand-bot/%i.env
 Restart=always
-RestartSec=10
+# 30 s: a crash loop must not eat the Google Sheets quota shared with the other instance
+RestartSec=30
+# one instance must not starve the other on a 1 GB machine
+MemoryMax=450M
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
 
 [Install]
 WantedBy=multi-user.target
