@@ -424,12 +424,12 @@ def requests(ctx) -> dict:
     return ctx.bot_data.setdefault("requests", {})
 
 
-async def close_requests(ctx, row, col):
-    """Запис скасовано: відкриті запити на заміну для цієї клітинки закреслюємо."""
-    for key in [k for k, v in requests(ctx).items() if k[:2] == (row, col) and v["state"] == "open"]:
+async def close_requests(ctx, match, mark="REPLACE_STALE_MARK"):
+    """Запис скасовано або зміна минула: відкриті запити на заміну закреслюємо, кнопку прибираємо."""
+    for key in [k for k, v in requests(ctx).items() if match(k) and v["state"] == "open"]:
         r = requests(ctx).pop(key)
         with lang(GROUP_LANG), suppress(TelegramError):
-            await ctx.bot.edit_message_text(f"<s>{r['html']}</s>\n\n{T.REPLACE_STALE_MARK}", chat_id=GROUP_ID,
+            await ctx.bot.edit_message_text(f"<s>{r['html']}</s>\n\n{getattr(T, mark)}", chat_id=GROUP_ID,
                                             message_id=r["mid"], reply_markup=None)
 
 
@@ -451,12 +451,12 @@ async def post_replacement(ctx, e: Entry, d, requester_id) -> bool:
     return True
 
 
-async def mark_stale(bot, msg):
+async def mark_stale(bot, msg, mark="REPLACE_STALE_MARK"):
     """Дописати до повідомлення із запитом, що він застарів, і прибрати кнопку."""
     if not msg or not msg.text:
         return
     with lang(GROUP_LANG if msg.chat.id == GROUP_ID else LANG.get()), suppress(TelegramError):
-        await msg.edit_text(f"<s>{msg.text_html}</s>\n\n{T.REPLACE_STALE_MARK}", reply_markup=None)
+        await msg.edit_text(f"<s>{msg.text_html}</s>\n\n{getattr(T, mark)}", reply_markup=None)
 
 
 async def can_replace(update: Update, ctx, a):
@@ -468,6 +468,10 @@ async def can_replace(update: Update, ctx, a):
         return await q.answer(T.NOT_REGISTERED_ALERT.format(bot=ctx.bot.username), show_alert=True)
     grid = store.grid(today())
     e, d = grid.entry_at(row, col), datetime.strptime(ds, "%Y%m%d").date()
+    if e and ended(d, e.slot):   # зміна вже минула - замінювати нічого
+        await q.answer(T.REPLACE_PAST, show_alert=True)
+        requests(ctx).pop((row, col, d), None)
+        return await mark_stale(ctx.bot, q.message, "REPLACE_PAST_MARK")
     # та сама людина в клітинці: ім'я не змінилось або власник запиту просто перейменувався
     same = e and (crc(e.name) == c or bool((rm := store.member(req)) and same_person(rm["name"], e.name)))
     if not same or e.person_on(d) != e.name:
@@ -703,7 +707,7 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         # якщо когось вже домовились замінити - заміна лишається разовим записом
         store.write([(e.row, e.col, f"{e.sub} {ddmm(e.date)}" if e.kind == "replaced" else "")])
         store.log(uid, name, "скасування: " + item)
-        await close_requests(ctx, e.row, e.col)
+        await close_requests(ctx, lambda k: k[:2] == (e.row, e.col))
         for k in [k for k in wx_out(ctx) if k[:2] == (e.row, e.col)]:   # людини в клітинці вже немає
             wx_out(ctx).pop(k)
         await q.edit_message_text(T.CANCELLED.format(item=item))
@@ -930,6 +934,9 @@ def cleanup() -> int:
 
 async def cleanup_job(ctx):
     cleanup()
+    await close_requests(ctx, lambda k: k[2] < today(), "REPLACE_PAST_MARK")
+    for k in [k for k in requests(ctx) if k[2] < today()]:   # знайдені заміни за минулі дні
+        requests(ctx).pop(k)
     for k in [k for k in wx_out(ctx) if k[2] < today()]:   # «не вийду через погоду» за минулі дні
         wx_out(ctx).pop(k)
 
