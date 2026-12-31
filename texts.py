@@ -113,7 +113,7 @@ UK = dict(
     BTN_OPEN_BOT="🤖 Відкрити бота",
 
     # --- сьогодні / нагадування ---
-    TODAY_POST="☀️ <b>Сьогодні, {day} {date}</b>\n{items}",
+    TODAY_POST="📅 <b>Сьогодні, {day} {date}</b>\n{items}",
     TODAY_LINE_OK="✅ {slot}: {people}",
     TODAY_LINE_LOW="🙋 {slot}: {people} — потрібно ще {n}",
     TODAY_LINE_WX="{icon} {slot}: {people}",
@@ -291,7 +291,7 @@ RU = dict(
                "Запрос увидят все, кто может помочь.",
     BTN_OPEN_BOT="🤖 Открыть бота",
 
-    TODAY_POST="☀️ <b>Сегодня, {day} {date}</b>\n{items}",
+    TODAY_POST="📅 <b>Сегодня, {day} {date}</b>\n{items}",
     TODAY_LINE_OK="✅ {slot}: {people}",
     TODAY_LINE_LOW="🙋 {slot}: {people} — нужно ещё {n}",
     TODAY_LINE_WX="{icon} {slot}: {people}",

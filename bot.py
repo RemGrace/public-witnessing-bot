@@ -25,7 +25,7 @@ load_env(sys.argv[1] if len(sys.argv) > 1 else ".env")
 from telegram import (BotCommand, InlineKeyboardButton as Btn, InlineKeyboardMarkup as Kb,  # noqa: E402
                       ReplyKeyboardMarkup, Update)
 from telegram.constants import ParseMode  # noqa: E402
-from telegram.error import BadRequest, TelegramError  # noqa: E402
+from telegram.error import BadRequest, NetworkError, TelegramError  # noqa: E402
 from telegram.ext import (Application, CallbackQueryHandler, CommandHandler, ContextTypes, PicklePersistence,  # noqa: E402
                           Defaults, MessageHandler, filters)
 
@@ -955,6 +955,8 @@ async def on_error(update, ctx: ContextTypes.DEFAULT_TYPE):
     err = ctx.error
     if isinstance(err, BadRequest) and any(s in str(err) for s in ("not modified", "too old")):
         return   # повторне натискання тієї ж кнопки або запізніла відповідь - не помилка
+    if isinstance(err, NetworkError) and not isinstance(update, Update):
+        return log.warning("Telegram: %s", err)   # обрив зв'язку під час опитування - бібліотека сама повторює
     if isinstance(err, SheetChanged):
         text = T.SHEET_CHANGED   # клітинку щойно поправили вручну - нічого не затерли
     else:
