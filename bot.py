@@ -252,6 +252,8 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await actions[text](update, ctx, m)
     elif ctx.user_data.get("await_name"):
         await set_name(update, ctx, " ".join(text.split()))
+    elif not m:   # меню без реєстрації не працює
+        await update.message.reply_text(T.NEED_START)
     else:
         await update.message.reply_text(T.USE_MENU, reply_markup=menu(await is_admin(ctx.bot, update.effective_user.id)))
 

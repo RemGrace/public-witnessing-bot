@@ -286,6 +286,7 @@ async def test_today_signup():
 async def test_register_and_rename():
     w = World()
     assert await w.text(STRANGER, "/start") == T.NOT_MEMBER
+    assert await w.text(STRANGER, "привіт") == T.NEED_START   # без меню, яке все одно не працює
     w.user_data[5] = {}
     assert T.ASK_NAME in await w.text(5, "/start")
     assert await w.text(5, "123") == T.BAD_NAME
@@ -306,6 +307,12 @@ async def test_rename_keeps_name_when_sheet_changed():
     except sheet.SheetChanged:
         pass
     assert w.store.member(ANNA)["name"] == "Мельник Анна"
+
+
+async def test_group_hint_names_real_buttons():
+    for code in ("uk", "ru"):   # підказка в темі заміни веде через кнопки, які справді є
+        with bot.lang(code):
+            assert T.BTN_MINE in T.AUTO_REPLY and T.BTN_NOT_COMING in T.AUTO_REPLY
 
 
 async def test_settings():
