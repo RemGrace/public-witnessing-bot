@@ -277,11 +277,28 @@ async def set_name(update: Update, ctx, name):
         store.save_member(u.id, u.username, name, LANG.get())
         store.log(u.id, name, f"зміна імені з «{old['name']}»")
         return await update.message.reply_text(T.RENAMED.format(name=name, n=len(changes)), reply_markup=kb)
+    if not grid.of_person(name) and (alike := alike_names(grid, name)):   # у таблиці «Саша», а людина пише «Олександр»
+        ctx.user_data.update(await_name=True, typed=name)   # можна й просто написати ім'я ще раз
+        return await update.message.reply_text(T.IS_IT_YOU.format(name=name), reply_markup=Kb(
+            [[Btn(e.name, callback_data=f"i:{e.row}:{e.col}")] for e in alike] + [[Btn(T.BTN_NOT_ME, callback_data="i:no")]]))
+    await register(update, ctx, u, name)
+
+
+def alike_names(grid, name) -> list:
+    return [e for e in grid.similar(name) if not store.find_member(e.name)][:5]
+
+
+async def register(update, ctx, u, name):
+    """Новий учасник. Якщо він уже є в розкладі - одразу його записи з кнопками."""
     store.save_member(u.id, u.username, name, LANG.get())
     store.log(u.id, name, "реєстрація")
-    found = grid.of_person(name)
-    extra = T.FOUND.format(items="\n".join("• " + describe(e, name) for e in found)) if found else ""
-    await update.message.reply_text(T.REGISTERED.format(name=name) + extra, reply_markup=kb)
+    ctx.user_data.pop("await_name", None)
+    ctx.user_data.pop("typed", None)
+    found = store.grid(today()).of_person(name)
+    await update.effective_chat.send_message(T.REGISTERED.format(name=name) + (T.FOUND if found else ""),
+                                             reply_markup=menu(await is_admin(ctx.bot, u.id)))
+    if found:
+        await show_mine(update, ctx, {"name": name})
 
 
 async def ask_rename(update, ctx, m):
@@ -677,6 +694,23 @@ async def b_lang(update, ctx, a, m):   # вибір мови ще до реєс�
     ctx.user_data["lang"] = a[0] if a[0] in TEXTS else "uk"
     set_lang(update.callback_query.from_user, m, ctx)
     await update.callback_query.edit_message_text(T.ASK_NAME, reply_markup=lang_kb())
+
+
+@button("i", registered=False)
+async def b_is_it_you(update, ctx, a, m):   # «Це ви?» при реєстрації: i:рядок:стовпець або i:no
+    q, typed = update.callback_query, ctx.user_data.get("typed")
+    if m or not typed:
+        return await q.edit_message_text(T.STALE)
+    name = typed
+    if a[0] != "no":   # лише з тих імен, які ми самі й запропонували
+        cell = int(a[0]), int(a[1])
+        name = next((e.name for e in alike_names(store.grid(today()), typed) if (e.row, e.col) == cell), None)
+    if not name:
+        return await q.edit_message_text(T.STALE)
+    if store.find_member(name):
+        return await q.edit_message_text(T.NAME_TAKEN)
+    await q.edit_message_text(f"✅ {name}")
+    await register(update, ctx, q.from_user, name)
 
 
 @button("r", anywhere=True)

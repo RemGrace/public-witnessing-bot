@@ -19,6 +19,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime
+from difflib import SequenceMatcher
 from zoneinfo import ZoneInfo
 
 log = logging.getLogger("sheet")
@@ -45,6 +46,15 @@ def name_key(name: str) -> frozenset:
 
 def same_person(a: str, b: str) -> bool:
     return bool(a.strip()) and name_key(a) == name_key(b)
+
+
+FOLD = str.maketrans("іїыiєэёґ", "ииииееег")
+
+
+def _alike(a: str, b: str) -> float:
+    """Наскільки схожі два слова; українське й російське написання («Гордына» / «Гордина») - те саме."""
+    a, b = (re.sub("['ьъ]", "", _apos(w).lower()).translate(FOLD) for w in (a, b))
+    return SequenceMatcher(None, a, b).ratio()
 
 
 def resolve_date(day: int, month: int, today: date) -> date:
@@ -172,6 +182,17 @@ class Grid:
         """Записи людини: свої клітинки + де вона когось замінює."""
         return [e for e in self.entries()
                 if same_person(e.name, name) or (e.kind == "replaced" and same_person(e.sub, name))]
+
+    def similar(self, name: str) -> list:
+        """Записи (по одному на ім'я), де прізвище таке саме чи майже таке: «Сірмай Саша» для «Сірмай Олександр»."""
+        words, best = name.split(), {}
+        for e in self.entries():
+            w = e.name.split()
+            if w and (max(_alike(words[0], x) for x in w) >= 0.8 or _alike(words[-1], w[0]) >= 0.8):
+                best.setdefault(name_key(e.name), e)
+        def total(e):
+            return sum(max(_alike(x, y) for y in e.name.split()) for x in words)
+        return sorted(best.values(), key=total, reverse=True)
 
     def cleanup_changes(self) -> list:
         """Минулі разові записи стерти, минулі заміни зняти, «з дати», що настала, - просто ім'я.

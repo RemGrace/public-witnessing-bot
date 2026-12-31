@@ -291,11 +291,45 @@ async def test_register_and_rename():
     assert T.ASK_NAME in await w.text(5, "/start")
     assert await w.text(5, "123") == T.BAD_NAME
     assert await w.text(5, "мельник анна") == T.NAME_TAKEN   # чуже ім'я
-    assert "Шевчук Олена" in await w.text(5, "шевчук олена")   # знайшли записи з таблиці
+    await w.text(5, "шевчук олена")
     assert w.store.member(5)["name"] == "Шевчук Олена"
     await w.press(5, "set:rename")
     await w.text(5, "Шевчук Леся")
     assert w.store.cell(2, 4) == "Шевчук Леся" and w.store.member(5)["name"] == "Шевчук Леся"
+
+
+async def newcomer(uid):
+    w = World()
+    w.user_data[uid] = {}
+    await w.text(uid, "/start")
+    return w
+
+
+async def test_register_shows_own_entries():
+    w = await newcomer(5)
+    last = await w.text(5, "олена шевчук")   # уже є в таблиці: одразу «Мої записи» з кнопками
+    assert last == bot.mine_view(w.ctx(5), {"name": "Шевчук Олена"})[0] and last != T.MINE_NONE
+    assert T.FOUND in w.sent[-2][1]
+
+
+async def test_register_similar_name():
+    w = await newcomer(5)
+    assert "Шевчук Леся" in await w.text(5, "Шевчук Леся") and not w.store.member(5)   # «Це ви?»
+    _, text = await w.press(5, "i:3:1")   # підроблена кнопка: чужий запис, якого не пропонували
+    assert text == T.STALE and not w.store.member(5)
+    await w.press(5, "i:2:4")
+    assert w.store.member(5)["name"] == "Шевчук Олена" and w.last != T.MINE_NONE
+    _, text = await w.press(5, "i:no")   # друге натискання
+    assert text == T.STALE and w.store.member(5)["name"] == "Шевчук Олена"
+
+    w = await newcomer(5)
+    await w.text(5, "Шевчук Леся")
+    await w.press(5, "i:no")
+    assert w.store.member(5)["name"] == "Шевчук Леся" and w.last == T.REGISTERED.format(name="Шевчук Леся")
+
+    w = await newcomer(5)
+    await w.text(5, "Мельник Оксана")   # схожа лише вже зареєстрована - не питаємо
+    assert w.store.member(5)["name"] == "Мельник Оксана"
 
 
 async def test_rename_keeps_name_when_sheet_changed():
