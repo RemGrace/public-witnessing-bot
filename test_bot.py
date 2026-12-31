@@ -11,7 +11,7 @@ from datetime import date, datetime
 from unittest.mock import AsyncMock
 
 os.environ.update(GROUP_ID="-100", SHEET_ID="x", GOOGLE_CREDENTIALS="x", TOPIC_REPLACE="2", TOPIC_SCHEDULE="3",
-                  TODAY_POST="09:00", REMIND_TIME="19:00", WEATHER="", GROUP_LANG="uk", TZ_NAME="Europe/Kyiv")
+                  SCHEDULE_POST="", TODAY_POST="09:00", REMIND_TIME="19:00", WEATHER="", GROUP_LANG="uk", TZ_NAME="Europe/Kyiv")
 sys.argv = sys.argv[:1]
 
 import sheet  # noqa: E402
@@ -372,6 +372,43 @@ async def test_admin():
     assert len(w.group()) == 1
     _, text = await w.press(OLEG, "q:3:1:20261214")   # звичайний учасник за іншого - ні
     assert text == T.STALE
+
+
+async def test_group_posts_ask_first():
+    w = World()
+    for kind, ask in ("post", T.ASK_POST), ("today", T.ASK_POST_TODAY):
+        _, text = await w.press(ADMIN, f"ad:{kind}")
+        assert text == ask and not w.group(), "без підтвердження в групу нічого не йде"
+    await w.press(ANNA, "ad:post:yes")   # не відповідальна
+    assert not w.group()
+    await w.press(ADMIN, "ad:post:yes")
+    await w.press(ADMIN, "ad:post:yes")   # подвійне натискання
+    assert len(w.group()) == 1 and w.last != T.ASK_POST
+    await w.press(ADMIN, "ad:today:yes")
+    assert len(w.group()) == 2
+
+
+async def test_post_timetable():
+    w = World()   # п'ятниця; у файлі налаштувань розклад вимкнено, «Сьогодні» - щодня о 09:00
+    async def tick(key, at):
+        n, c = len(w.group()), w.ctx(ADMIN)
+        c.job = types.SimpleNamespace(data=(key, at))
+        await bot.post_job(c)
+        return len(w.group()) - n
+    _, text = await w.press(ADMIN, "ad:sc")
+    assert T.POST_OFF in text and await tick("schedule_post", "18:00") == 0
+    _, text = await w.press(ADMIN, "ad:sd:4")
+    assert T.POST_ON.format(days=T.DAYS[4], time="18:00") in text
+    await w.press(ADMIN, "ad:st:1900")
+    assert await tick("schedule_post", "18:00") == 0 and await tick("schedule_post", "19:00") == 1
+    await w.press(ADMIN, "ad:st:0333")   # такого часу немає
+    await w.press(ANNA, "ad:sd:4")       # не відповідальна
+    assert w.bot_data["schedule_post"] == {"days": [4], "time": "19:00"}
+    await w.press(ADMIN, "ad:sd:4")
+    assert await tick("schedule_post", "19:00") == 0
+    assert await tick("today_post", "09:00") == 1
+    await w.press(ADMIN, "ad:td:4")
+    assert await tick("today_post", "09:00") == 0
 
 
 async def test_forged_and_broken_buttons():

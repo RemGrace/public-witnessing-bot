@@ -39,7 +39,7 @@ MIN_PEOPLE = int(os.environ.get("MIN_PEOPLE", 2))
 TOPIC_REPLACE = int(os.environ.get("TOPIC_REPLACE") or 0) or None
 TOPIC_SCHEDULE = int(os.environ.get("TOPIC_SCHEDULE") or 0) or None
 TOPIC_TODAY = int(os.environ.get("TOPIC_TODAY") or 0) or TOPIC_REPLACE
-SCHEDULE_POST = os.environ.get("SCHEDULE_POST", "")      # "mon,thu 18:00"; порожньо - вимкнено
+SCHEDULE_POST = os.environ.get("SCHEDULE_POST", "")      # "mon,thu 18:00"; порожньо - вимкнено. Далі змінюють у боті
 TODAY_POST = os.environ.get("TODAY_POST", "")            # "09:00"
 REMIND_TIME = os.environ.get("REMIND_TIME", "")          # "19:00"
 AUTO_REPLY = os.environ.get("AUTO_REPLY", "1") == "1"
@@ -49,7 +49,6 @@ GROUP_LANG = os.environ.get("GROUP_LANG", "uk")              # мова пові
 SHEET_URL = f"https://docs.google.com/spreadsheets/d/{os.environ['SHEET_ID']}/edit"
 NAME_RE = re.compile(r"[^\W\d_]+(?:[ '\-ʼ’][^\W\d_]+){1,3}")
 ASK_RE = re.compile(r"замін|замен|напарник|хто може|кто может|хто зможе|кто сможет", re.I)
-DOW = dict(sun=0, mon=1, tue=2, wed=3, thu=4, fri=5, sat=6)   # так рахує PTB: 0 = неділя
 
 log = logging.getLogger("bot")
 # ponytail: читання - з копії в пам'яті (мить), запис у Google синхронний ~0.4 с; asyncio.to_thread, якщо людей стане сотні одночасно
@@ -428,27 +427,37 @@ async def show_admin(update, ctx, m):
 def admin_kb():
     return Kb([[Btn(T.BTN_POST_SCHEDULE, callback_data="ad:post"), Btn(T.BTN_POST_TODAY, callback_data="ad:today")],
                [Btn(T.BTN_ADMIN_REPLACE, callback_data="ad:repl")]]
-              + ([[Btn(T.BTN_TODAY_CFG, callback_data="ad:tc")]] if TODAY_POST else [])
+              + [[Btn(T.BTN_TODAY_CFG, callback_data="ad:tc")], [Btn(T.BTN_SCHEDULE_CFG, callback_data="ad:sc")]]
               + [[Btn(T.BTN_CLEANUP, callback_data="ad:cleanup"), Btn(T.BTN_SHEET, url=SHEET_URL)]])
 
 
-TODAY_TIMES = sorted({"08:00", "09:00", "10:00", "11:00", "12:00", TODAY_POST} - {""})
+WD = {x: i for i, x in enumerate("mon tue wed thu fri sat sun".split())}
+_days, _, _at = SCHEDULE_POST.partition(" ")
+# два пости в групу за розкладом. Налаштування з файлу - лише початкові; далі дні й час задають відповідальні в боті
+POSTS = {   # ключ у bot_data -> (вид кнопки, початкові дні, початковий час, можливі години)
+    "today_post": ("t", list(range(7)) if TODAY_POST else [], TODAY_POST or "09:00", {"08:00", "09:00", "10:00", "11:00", "12:00"}),
+    "schedule_post": ("s", [WD[x] for x in _days.split(",") if x], _at or "18:00", {"09:00", "12:00", "18:00", "19:00", "20:00"}),
+}
 
 
-def today_cfg(ctx) -> dict:
-    """Коли публікувати «Сьогодні»: дні тижня (0 = Пн) і час. Задають відповідальні в боті."""
-    return ctx.bot_data.setdefault("today_post", {"days": list(range(7)), "time": TODAY_POST})
+def post_times(key) -> list:
+    return sorted(POSTS[key][3] | {POSTS[key][2]})
 
 
-def today_panel(ctx):
-    c = today_cfg(ctx)
+def post_cfg(ctx, key) -> dict:
+    """Коли публікувати: дні тижня (0 = Пн; порожньо - вимкнено) і час."""
+    return ctx.bot_data.setdefault(key, {"days": list(POSTS[key][1]), "time": POSTS[key][2]})
+
+
+def post_panel(ctx, key):
+    c, k = post_cfg(ctx, key), POSTS[key][0]
     def day(w):
-        return Btn(("✅" if w in c["days"] else "") + T.DAYS[w], callback_data=f"ad:td:{w}")
+        return Btn(("✅" if w in c["days"] else "") + T.DAYS[w], callback_data=f"ad:{k}d:{w}")
     kb = [[day(w) for w in range(4)], [day(w) for w in range(4, 7)],
-          [Btn(("✅" if t == c["time"] else "") + t, callback_data=f"ad:tt:{t.replace(':', '')}") for t in TODAY_TIMES],
+          [Btn(("✅" if t == c["time"] else "") + t, callback_data=f"ad:{k}t:{t.replace(':', '')}") for t in post_times(key)],
           [Btn(T.BTN_DONE, callback_data="ad:menu")]]
-    days = ", ".join(T.DAYS[w] for w in sorted(c["days"])) or T.TODAY_OFF
-    return T.TODAY_CFG.format(time=c["time"], min=MIN_PEOPLE, days=days), Kb(kb)
+    now = T.POST_ON.format(days=", ".join(T.DAYS[w] for w in sorted(c["days"])), time=c["time"]) if c["days"] else T.POST_OFF
+    return (T.TODAY_CFG if key == "today_post" else T.SCHEDULE_CFG).format(min=MIN_PEOPLE) + T.POST_CFG.format(now=now), Kb(kb)
 
 
 # ---------- заміни ----------
@@ -1003,22 +1012,37 @@ async def b_admin(update, ctx, a, m):
     if not await is_admin(ctx.bot, uid):   # права перевіряємо на кожне натискання
         return
     grid = store.grid(today())
-    if a[0] == "post":
-        await post_schedule(ctx)
+    if a[0] in ("post", "today") and a[1:] != ["yes"]:   # пост побачить уся група - спершу питаємо
+        return await q.edit_message_text(T.ASK_POST if a[0] == "post" else T.ASK_POST_TODAY, reply_markup=Kb(
+            [[Btn(T.BTN_YES_POST, callback_data=f"ad:{a[0]}:yes"), Btn(T.BTN_NO, callback_data="ad:menu")]]))
+    if a[0] in ("post", "today"):
+        await q.edit_message_text(T.ADMIN, reply_markup=admin_kb())
+        last = ctx.bot_data.setdefault("posted", {})
+        if clock.time() - last.get(a[0], 0) < 60:   # «Так» натиснули двічі - пост один
+            return
+        last[a[0]] = clock.time()
+        if a[0] == "post":
+            await post_schedule(ctx)
+        elif not await post_today(ctx, force=True):
+            return await q.message.reply_text(T.NOTHING_TODAY)
+        store.log(uid, m["name"], "пост у групу: " + ("розклад" if a[0] == "post" else "«Сьогодні»"))
         return await q.message.reply_text(T.POSTED)
-    if a[0] == "today":
-        return await q.message.reply_text(T.POSTED if await post_today(ctx, force=True) else T.NOTHING_TODAY)
     if a[0] == "cleanup":
         return await q.message.reply_text(T.CLEANUP_DONE.format(n=cleanup()))
-    if a[0] in ("td", "tt"):   # налаштування поста «Сьогодні»: день увімкнути/вимкнути, час
-        c = today_cfg(ctx)
-        if a[0] == "td":
+    if a[0] in ("tc", "td", "tt", "sc", "sd", "st"):   # коли публікувати: день увімкнути/вимкнути, час
+        key = "today_post" if a[0][0] == "t" else "schedule_post"
+        c = post_cfg(ctx, key)
+        if a[0][1] == "d":
             c["days"] = sorted(set(c["days"]) ^ {int(a[1]) % 7})
-        elif f"{a[1][:2]}:{a[1][2:]}" in TODAY_TIMES:
-            c["time"] = f"{a[1][:2]}:{a[1][2:]}"
-        store.log(uid, m["name"], f"пост «Сьогодні»: {','.join(T.DAYS[w] for w in c['days']) or 'вимкнено'} о {c['time']}")
-    if a[0] in ("tc", "td", "tt"):
-        text, kb = today_panel(ctx)
+        elif a[0][1] == "t":
+            at = f"{a[1][:2]}:{a[1][2:]}"
+            if at not in post_times(key) or at == c["time"]:
+                return
+            c["time"] = at
+        if a[0][1] != "c":
+            store.log(uid, m["name"], f"пост {'«Сьогодні»' if key == 'today_post' else '«Розклад»'}: "
+                                      f"{','.join(T.DAYS[w] for w in c['days']) or 'вимкнено'} о {c['time']}")
+        text, kb = post_panel(ctx, key)
         return await q.edit_message_text(text, reply_markup=kb)
     if a[0] == "menu":
         return await q.edit_message_text(T.ADMIN, reply_markup=admin_kb())
@@ -1118,14 +1142,11 @@ async def cleanup_job(ctx):
         wx_out(ctx).pop(k)
 
 
-async def schedule_job(ctx):
-    await post_schedule(ctx)
-
-
-async def today_job(ctx):
-    c = today_cfg(ctx)   # задача стоїть на кожен можливий час; публікуємо лише в обраний день і час
-    if ctx.job.data == c["time"] and today().weekday() in c["days"]:
-        await post_today(ctx)
+async def post_job(ctx):
+    key, at = ctx.job.data   # задача стоїть на кожен можливий час; публікуємо лише в обраний день і час
+    c = post_cfg(ctx, key)
+    if at == c["time"] and today().weekday() in c["days"]:
+        await (post_today(ctx) if key == "today_post" else post_schedule(ctx))
 
 
 async def refresh_job(ctx):
@@ -1193,12 +1214,9 @@ def main():
     jq.run_repeating(refresh_job, 15, first=15)   # копія таблиці свіжа: ручні правки видно за ~15 с
     late = {"misfire_grace_time": 600}   # бот був зайнятий у ту секунду - виконати із запізненням, а не пропустити
     jq.run_daily(cleanup_job, hhmm("00:05"), job_kwargs=late)
-    if SCHEDULE_POST:
-        days, at = SCHEDULE_POST.split()
-        jq.run_daily(schedule_job, hhmm(at), days=tuple(DOW[x] for x in days.split(",")), job_kwargs=late)
-    if TODAY_POST:
-        for t in TODAY_TIMES:
-            jq.run_daily(today_job, hhmm(t), data=t, name=f"today {t}", job_kwargs=late)
+    for key in POSTS:
+        for t in post_times(key):
+            jq.run_daily(post_job, hhmm(t), data=(key, t), name=f"{key} {t}", job_kwargs=late)
     if REMIND_TIME:
         for opt in set(REMIND_OPTIONS) | {(1, REMIND_TIME)}:
             jq.run_daily(remind_job, hhmm(opt[1]), data=opt, name=f"remind {opt}", job_kwargs=late)
