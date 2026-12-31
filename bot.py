@@ -186,9 +186,9 @@ def wx_names(ctx, d) -> list:
     return [v["name"] for k, v in wx_out(ctx).items() if k[2] == d]
 
 
-def days_kb(grid, prefix="d"):
+def days_kb(grid, prefix="d", back=None):
     btns = [Btn(T.DAYS_FULL[w], callback_data=f"{prefix}:{w}") for w in sorted(grid.days.values())]
-    return Kb([btns[i:i + 3] for i in range(0, len(btns), 3)])
+    return Kb([btns[i:i + 3] for i in range(0, len(btns), 3)] + ([[Btn(T.BTN_BACK, callback_data=back)]] if back else []))
 
 
 def bot_link(ctx, start):
@@ -421,14 +421,18 @@ def entry_view(ctx, e, me):
 async def show_admin(update, ctx, m):
     if not await is_admin(ctx.bot, m["tg_id"]):
         return await update.effective_chat.send_message(T.USE_MENU)
-    await fresh(ctx, await update.effective_chat.send_message(T.ADMIN, reply_markup=admin_kb()))
+    await fresh(ctx, await update.effective_chat.send_message(admin_text(ctx), reply_markup=admin_kb()))
 
 
-def admin_kb():
-    return Kb([[Btn(T.BTN_POST_SCHEDULE, callback_data="ad:post"), Btn(T.BTN_POST_TODAY, callback_data="ad:today")],
-               [Btn(T.BTN_ADMIN_REPLACE, callback_data="ad:repl")]]
-              + [[Btn(T.BTN_TODAY_CFG, callback_data="ad:tc")], [Btn(T.BTN_SCHEDULE_CFG, callback_data="ad:sc")]]
-              + [[Btn(T.BTN_CLEANUP, callback_data="ad:cleanup"), Btn(T.BTN_SHEET, url=SHEET_URL)]])
+def admin_text(ctx):
+    return T.ADMIN.format(today=post_when(ctx, "today_post"), schedule=post_when(ctx, "schedule_post"))
+
+
+def admin_kb():   # по одній у ряд: на вузькому телефоні Telegram обрізає довгі назви
+    return Kb([[Btn(T.BTN_ADMIN_REPLACE, callback_data="ad:repl")],
+               [Btn(T.BTN_POST_SCHEDULE, callback_data="ad:post")], [Btn(T.BTN_POST_TODAY, callback_data="ad:today")],
+               [Btn(T.BTN_SCHEDULE_CFG, callback_data="ad:sc")], [Btn(T.BTN_TODAY_CFG, callback_data="ad:tc")],
+               [Btn(T.BTN_SHEET, url=SHEET_URL)]])
 
 
 WD = {x: i for i, x in enumerate("mon tue wed thu fri sat sun".split())}
@@ -449,15 +453,22 @@ def post_cfg(ctx, key) -> dict:
     return ctx.bot_data.setdefault(key, {"days": list(POSTS[key][1]), "time": POSTS[key][2]})
 
 
+def post_when(ctx, key) -> str:
+    c = post_cfg(ctx, key)
+    return T.POST_ON.format(days=", ".join(T.DAYS[w] for w in sorted(c["days"])), time=c["time"]) if c["days"] else T.POST_OFF
+
+
 def post_panel(ctx, key):
     c, k = post_cfg(ctx, key), POSTS[key][0]
     def day(w):
         return Btn(("✅" if w in c["days"] else "") + T.DAYS[w], callback_data=f"ad:{k}d:{w}")
-    kb = [[day(w) for w in range(4)], [day(w) for w in range(4, 7)],
-          [Btn(("✅" if t == c["time"] else "") + t, callback_data=f"ad:{k}t:{t.replace(':', '')}") for t in post_times(key)],
-          [Btn(T.BTN_DONE, callback_data="ad:menu")]]
-    now = T.POST_ON.format(days=", ".join(T.DAYS[w] for w in sorted(c["days"])), time=c["time"]) if c["days"] else T.POST_OFF
-    return (T.TODAY_CFG if key == "today_post" else T.SCHEDULE_CFG).format(min=MIN_PEOPLE) + T.POST_CFG.format(now=now), Kb(kb)
+    at = [Btn(("✅" if t == c["time"] else "") + t, callback_data=f"ad:{k}t:{t.replace(':', '')}") for t in post_times(key)]
+    kb = [[day(w) for w in range(4)], [day(w) for w in range(4, 7)], *(at[i:i + 3] for i in range(0, len(at), 3))]
+    if c["days"]:
+        kb.append([Btn(T.BTN_POST_OFF, callback_data=f"ad:{k}o")])
+    kb.append([Btn(T.BTN_DONE, callback_data="ad:menu")])
+    text = T.TODAY_CFG if key == "today_post" else T.SCHEDULE_CFG
+    return text.format(min=MIN_PEOPLE) + T.POST_CFG.format(now=post_when(ctx, key)), Kb(kb)
 
 
 # ---------- заміни ----------
@@ -545,7 +556,8 @@ async def can_replace(update: Update, ctx, a, m):
     owner = next((x for x in members.values() if same_person(x["name"], e.name)), None)
     for uid in {req, owner["tg_id"] if owner else req} - {m["tg_id"], 0}:
         with lang(mlang(members.get(uid))):
-            await dm(ctx.bot, uid, T.REPLACE_DONE_REQUESTER.format(**args()))
+            mine = owner and uid == owner["tg_id"]   # інакше запит подав відповідальний за іншу людину
+            await dm(ctx.bot, uid, (T.REPLACE_DONE_REQUESTER if mine else T.REPLACE_DONE_ADMIN).format(**args()))
 
 
 # ---------- «сьогодні» ----------
@@ -897,20 +909,37 @@ async def b_weather(update, ctx, a, m):
 
 @button("w")
 async def b_replace_dates(update, ctx, a, m):
-    """«Не прийду»: вибір дати. Власник далі вирішує, чи шукати заміну; відповідальний - одразу запит."""
+    """«Не прийду»: вибір дати. Власник далі вирішує, чи шукати заміну; відповідальний - підтверджує запит."""
     q, name = update.callback_query, m["name"]
     e = store.grid(today()).entry_at(int(a[0]), int(a[1]))
     own = e and same_person(e.name, name)
     if not e or not (own or await is_admin(ctx.bot, m["tg_id"])) or e.kind == "once":   # разовий запис лише скасовують
         return await q.edit_message_text(T.STALE)
+    back = [Btn(T.BTN_BACK, callback_data=f"e:{e.row}:{e.col}" if own else f"ad:s:{e.weekday}:{e.slot.key}")]
     if e.kind == "replaced":
-        return await q.edit_message_text(T.REPLACE_BUSY.format(date=ddmm(e.date)))
-    kb = [[Btn(f"{T.DAYS[d.weekday()]} {ddmm(d)}", callback_data=f"{'k' if own else 'q'}:{e.row}:{e.col}:{d:%Y%m%d}")]
+        return await q.edit_message_text(T.REPLACE_BUSY.format(date=ddmm(e.date)), reply_markup=Kb([back]))
+    if not own and (open_ := searching(ctx, e)):   # одну заміну вже шукаємо: можна скасувати, якщо помилились
+        return await q.edit_message_text(T.ADMIN_SEARCHING.format(name=e.name, date=ddmm(open_[0])), reply_markup=Kb(
+            [[Btn(T.BTN_CANCEL_REQUEST, callback_data=f"u:{e.row}:{e.col}:{open_[0]:%Y%m%d}")], back]))
+    kb = [[Btn(f"{T.DAYS[d.weekday()]} {ddmm(d)}", callback_data=f"{'k' if own else 'Q'}:{e.row}:{e.col}:{d:%Y%m%d}")]
           for d in next_dates(e.weekday, e.slot) if e.person_on(d)]
-    if own:
-        kb.append([Btn(T.BTN_BACK, callback_data=f"e:{e.row}:{e.col}")])
-    text = (T.PICK_NOT_COMING_DATE if own else T.PICK_REPLACE_DATE).format(day=T.DAYS_FULL[e.weekday], slot=e.slot.label)
-    await q.edit_message_text(text, reply_markup=Kb(kb))
+    args = dict(day=T.DAYS_FULL[e.weekday], slot=e.slot.label, name=e.name)
+    await q.edit_message_text((T.PICK_NOT_COMING_DATE if own else T.PICK_REPLACE_DATE).format(**args), reply_markup=Kb([*kb, back]))
+
+
+@button("Q")
+async def b_request_ask(update, ctx, a, m):   # відповідальний: запит побачить уся група - спершу питаємо
+    q = update.callback_query
+    e, d = store.grid(today()).entry_at(int(a[0]), int(a[1])), as_date(a[2])
+    if not e or not await is_admin(ctx.bot, m["tg_id"]) or e.person_on(d) != e.name or d not in next_dates(e.weekday, e.slot):
+        return await q.edit_message_text(T.STALE)
+    ds = f"{e.row}:{e.col}"
+    await q.edit_message_text(T.ASK_REQUEST.format(**who(e, d)), reply_markup=Kb(
+        [[Btn(T.BTN_YES_POST, callback_data=f"q:{ds}:{d:%Y%m%d}")], [Btn(T.BTN_BACK, callback_data=f"w:{ds}")]]))
+
+
+def who(e, d) -> dict:
+    return dict(day=T.DAYS_FULL[e.weekday], date=ddmm(d), slot=e.slot.label, name=e.name)
 
 
 @button("k")
@@ -947,28 +976,39 @@ async def b_request(update, ctx, a, m):
     ok = await post_replacement(ctx, e, d, uid)
     if ok:
         store.log(uid, name, f"запит на заміну: {e.name}, {ddmm(d)} {e.slot.label}")
-    await q.edit_message_text((T.REPLACE_POSTED if own else T.REPLACE_POSTED_ADMIN) if ok else T.REPLACE_DUP)
+    if own:
+        return await q.edit_message_text(T.REPLACE_POSTED if ok else T.REPLACE_DUP)
+    await q.edit_message_text(T.REPLACE_POSTED_ADMIN.format(**who(e, d)) if ok else T.REPLACE_DUP, reply_markup=Kb(
+        [[Btn(T.BTN_CANCEL_REQUEST, callback_data=f"u:{e.row}:{e.col}:{d:%Y%m%d}")]]))
 
 
 @button("u")
-async def b_withdraw(update, ctx, a, m):   # власник передумав: вийде сам, заміна не потрібна
+async def b_withdraw(update, ctx, a, m):
+    """Запит на заміну більше не потрібен: власник вийде сам або відповідальний помилився чи передумав."""
     q = update.callback_query
-    e, d = my_entry(a, m["name"]), as_date(a[2])
-    if not e or ended(d, e.slot):
+    e, d = store.grid(today()).entry_at(int(a[0]), int(a[1])), as_date(a[2])
+    own = e and same_person(e.name, m["name"])
+    if not e or ended(d, e.slot) or not (own or await is_admin(ctx.bot, m["tg_id"])):
         return await q.edit_message_text(T.STALE)
-    key = (e.row, e.col, d)
-    args = dict(day=T.DAYS_FULL[e.weekday], date=ddmm(d), slot=e.slot.label, name=e.name)
+    key, args = (e.row, e.col, d), who(e, d)
     if e.kind == "replaced" and e.date == d:   # заміну вже взяли: не забираємо, людина вже підлаштувала плани
-        return await q.edit_message_text(T.WITHDRAW_TAKEN.format(sub=e.sub, **args))
+        return await q.edit_message_text((T.WITHDRAW_TAKEN if own else T.CANCEL_TAKEN).format(sub=e.sub, **args))
     r = requests(ctx).get(key)
     if not (r and r["state"] == "open"):
         return await q.edit_message_text(T.STALE)
     requests(ctx).pop(key)
     with lang(GROUP_LANG), suppress(TelegramError):
-        await ctx.bot.edit_message_text(f"<s>{r['html']}</s>\n\n{T.REPLACE_WITHDRAWN_MARK}",
+        await ctx.bot.edit_message_text(f"<s>{r['html']}</s>\n\n{T.REPLACE_WITHDRAWN_MARK if own else T.REPLACE_CANCELLED_MARK}",
                                         chat_id=GROUP_ID, message_id=r["mid"], reply_markup=None)
-    store.log(m["tg_id"], m["name"], f"скасував запит на заміну, вийде сам: {ddmm(d)} {e.slot.label}")
-    await q.edit_message_text(T.WITHDRAWN.format(**args))
+    if own:
+        store.log(m["tg_id"], m["name"], f"скасував запит на заміну, вийде сам: {ddmm(d)} {e.slot.label}")
+        return await q.edit_message_text(T.WITHDRAWN.format(**args))
+    store.log(m["tg_id"], m["name"], f"скасував запит на заміну: {e.name}, {ddmm(d)} {e.slot.label}")
+    await q.edit_message_text(T.REQUEST_CANCELLED.format(**args))
+    owner = next((x for x in store.members() if same_person(x["name"], e.name)), None)
+    if owner:   # інакше людина думала б, що заміну ще шукають
+        with lang(mlang(owner)):
+            await dm(ctx.bot, owner["tg_id"], T.REQUEST_CANCELLED_OWNER.format(**who(e, d)))
 
 
 # --- налаштування ---
@@ -1016,7 +1056,7 @@ async def b_admin(update, ctx, a, m):
         return await q.edit_message_text(T.ASK_POST if a[0] == "post" else T.ASK_POST_TODAY, reply_markup=Kb(
             [[Btn(T.BTN_YES_POST, callback_data=f"ad:{a[0]}:yes"), Btn(T.BTN_NO, callback_data="ad:menu")]]))
     if a[0] in ("post", "today"):
-        await q.edit_message_text(T.ADMIN, reply_markup=admin_kb())
+        await q.edit_message_text(admin_text(ctx), reply_markup=admin_kb())
         last = ctx.bot_data.setdefault("posted", {})
         if clock.time() - last.get(a[0], 0) < 60:   # «Так» натиснули двічі - пост один
             return
@@ -1027,13 +1067,13 @@ async def b_admin(update, ctx, a, m):
             return await q.message.reply_text(T.NOTHING_TODAY)
         store.log(uid, m["name"], "пост у групу: " + ("розклад" if a[0] == "post" else "«Сьогодні»"))
         return await q.message.reply_text(T.POSTED)
-    if a[0] == "cleanup":
-        return await q.message.reply_text(T.CLEANUP_DONE.format(n=cleanup()))
-    if a[0] in ("tc", "td", "tt", "sc", "sd", "st"):   # коли публікувати: день увімкнути/вимкнути, час
+    if a[0] in ("tc", "td", "tt", "to", "sc", "sd", "st", "so"):   # коли публікувати: день увімкнути/вимкнути, час, вимкнути зовсім
         key = "today_post" if a[0][0] == "t" else "schedule_post"
         c = post_cfg(ctx, key)
         if a[0][1] == "d":
             c["days"] = sorted(set(c["days"]) ^ {int(a[1]) % 7})
+        elif a[0][1] == "o":
+            c["days"] = []
         elif a[0][1] == "t":
             at = f"{a[1][:2]}:{a[1][2:]}"
             if at not in post_times(key) or at == c["time"]:
@@ -1045,19 +1085,19 @@ async def b_admin(update, ctx, a, m):
         text, kb = post_panel(ctx, key)
         return await q.edit_message_text(text, reply_markup=kb)
     if a[0] == "menu":
-        return await q.edit_message_text(T.ADMIN, reply_markup=admin_kb())
+        return await q.edit_message_text(admin_text(ctx), reply_markup=admin_kb())
     if a[0] == "repl":
-        return await fresh(ctx, await q.message.reply_text(T.ADMIN_PICK_DAY, reply_markup=days_kb(grid, "ad:d")))
+        return await q.edit_message_text(T.ADMIN_PICK_DAY, reply_markup=days_kb(grid, "ad:d", back="ad:menu"))
     if a[0] == "d":
         w = int(a[1])
         grid.col_of(w)
-        rows = [[Btn(s.label, callback_data=f"ad:s:{w}:{s.key}")] for s in grid.slots]
+        rows = [[Btn(s.label, callback_data=f"ad:s:{w}:{s.key}")] for s in grid.slots] + [[Btn(T.BTN_BACK, callback_data="ad:repl")]]
         return await q.edit_message_text(T.PICK_SLOT.format(day=T.DAYS_FULL[w]), reply_markup=Kb(rows))
     if a[0] == "s":
         w, s = int(a[1]), grid.slot_by_key(a[2])
         rows = [[Btn(e.name, callback_data=f"w:{e.row}:{e.col}")] for e in grid.entries(w, s) if e.kind != "once"]
-        return await q.edit_message_text(T.ADMIN_PICK_PERSON.format(day=T.DAYS_FULL[w], slot=s.label),
-                                         reply_markup=Kb(rows or [[Btn(T.BTN_BACK, callback_data=f"ad:d:{w}")]]))
+        return await q.edit_message_text((T.ADMIN_PICK_PERSON if rows else T.ADMIN_NOBODY).format(day=T.DAYS_FULL[w], slot=s.label),
+                                         reply_markup=Kb([*rows, [Btn(T.BTN_BACK, callback_data=f"ad:d:{w}")]]))
 
 
 # ---------- група ----------

@@ -362,9 +362,8 @@ async def test_settings():
 
 async def test_admin():
     w = World()
-    _, text = await w.press(ANNA, "ad:cleanup")   # не відповідальна
     assert w.store.cell(10, 2) == "Тестенко Олег 01.12"
-    await w.press(ADMIN, "ad:cleanup")
+    bot.cleanup()
     assert w.store.cell(10, 2) == ""
     await w.press(ADMIN, "ad:td:0")
     assert 0 not in w.bot_data["today_post"]["days"]
@@ -372,6 +371,30 @@ async def test_admin():
     assert len(w.group()) == 1
     _, text = await w.press(OLEG, "q:3:1:20261214")   # звичайний учасник за іншого - ні
     assert text == T.STALE
+
+
+async def test_admin_replacement_ask_and_cancel():
+    w, key = World(), (3, 1, date(2026, 12, 7))
+    _, text = await w.press(ADMIN, "Q:3:1:20261207")
+    assert "Мельник Анна" in text and not w.group(), "спершу питаємо, у групі ще нічого"
+    _, text = await w.press(OLEG, "Q:3:1:20261207")   # звичайний учасник - ні
+    assert text == T.STALE
+    await w.press(ADMIN, "q:3:1:20261207")
+    assert len(w.group()) == 1
+    _, text = await w.press(ADMIN, "w:3:1")   # помилились датою: бачимо запит і можемо скасувати
+    assert "07.12" in text
+    _, text = await w.press(OLEG, "u:3:1:20261207")   # чужий запит звичайному учаснику не скасувати
+    assert text == T.STALE and w.bot_data["requests"][key]["state"] == "open"
+    _, text = await w.press(ADMIN, "u:3:1:20261207")
+    assert "Мельник Анна" in text and not w.bot_data["requests"]
+    assert "скасував" in next(t for c, t in reversed(w.sent) if c == ANNA)   # власниця знає, що знову стоїть
+    await w.press(ADMIN, "q:3:1:20261214")   # тепер інша дата вільна
+    r = w.bot_data["requests"][(3, 1, date(2026, 12, 14))]
+    await w.press(OLEG, f"r:3:1:20261214:{bot.crc('Мельник Анна')}:{r['mid']}:{ADMIN}", chat=bot.GROUP_ID)
+    told = {c: t for c, t in w.sent if c in (ANNA, ADMIN)}
+    assert "Вас замінить" in told[ANNA] and "замість Мельник Анна" in told[ADMIN]
+    _, text = await w.press(ADMIN, "u:3:1:20261214")   # уже взяли - не забираємо
+    assert "Петренко Олег" in text and w.store.cell(3, 1) == "Петренко Олег 14.12"
 
 
 async def test_group_posts_ask_first():
@@ -407,8 +430,10 @@ async def test_post_timetable():
     await w.press(ADMIN, "ad:sd:4")
     assert await tick("schedule_post", "19:00") == 0
     assert await tick("today_post", "09:00") == 1
-    await w.press(ADMIN, "ad:td:4")
-    assert await tick("today_post", "09:00") == 0
+    await w.press(ADMIN, "ad:to")   # вимкнути однією кнопкою
+    assert await tick("today_post", "09:00") == 0 and w.bot_data["today_post"]["days"] == []
+    _, text = await w.press(ADMIN, "ad:menu")
+    assert text.count(T.POST_OFF) == 2   # стан обох постів видно в меню
 
 
 async def test_forged_and_broken_buttons():

@@ -12,7 +12,7 @@ Updates are handled one at a time (no `concurrent_updates`): this is what makes 
 ## Flow of a button
 `on_button` → look up the kind in `BUTTONS` → ignore if the data is not among the buttons under that message (`under`), or a private-only kind arrives from the group → member lookup → handler `(update, ctx, a, m)`. `ValueError`/`IndexError` from broken data end as "stale". Other errors go to `on_error` (alert in the group, message in private).
 
-callback_data kinds: `signup days d s p o` sign-up; `mine e x X` my entries and cancel; `w k q u` replacement (dates, ask, request, withdraw); `g G` weather out/back; `r` take a replacement (group); `t f` "I can" under the today / freed post (group); `set:*` settings; `ad:*` coordinators; `lang` and `i` ("is this you?": a similar name from the sheet) before registration.
+callback_data kinds: `signup days d s p o` sign-up; `mine e x X` my entries and cancel; `w k Q q u` replacement (dates, ask the owner, ask the coordinator, request, withdraw); `g G` weather out/back; `r` take a replacement (group); `t f` "I can" under the today / freed post (group); `set:*` settings; `ad:*` coordinators; `lang` and `i` ("is this you?": a similar name from the sheet) before registration.
 
 ## Entry kinds
 `weekly` (optionally "from date": `Name (з 09.01)`, `Entry.date` = start), `once` (`Name 12.12`), `replaced` (cell shows `Sub 12.12`, cell note `замість: Owner`). A cell holds one replacement at a time. Nightly cleanup (00:05) erases past one-time entries, restores replaced cells, strips a reached "from date".
