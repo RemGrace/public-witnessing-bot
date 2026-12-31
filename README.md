@@ -1,6 +1,6 @@
 # public-witnessing-bot
 
-Telegram bot for signing up to public witnessing (literature cart / stand) shifts. The schedule lives in a Google Sheet, which stays the single source of truth: the bot reads it before every action, so manual edits made by coordinators are picked up automatically.
+Telegram bot for signing up to public witnessing (literature cart / stand) shifts. The schedule lives in a Google Sheet, which stays the single source of truth: the bot keeps a copy refreshed every 15 seconds and checks the cell before every write, so manual edits made by coordinators are picked up automatically.
 
 Interface languages: Ukrainian and Russian. Each member picks a language in settings (the default follows their Telegram language); group posts use `GROUP_LANG`. All texts live in `texts.py`.
 
@@ -27,6 +27,8 @@ The grid sheet (default `NEW`) has a header row with weekday names (UA/RU). Colu
 | `Шевченко Тарас 12.12` | once, on that date |
 | `Іваненко Іван 12.12` + cell note `замість: Шевченко Тарас` | weekly entry of Шевченко Тарас, replaced on 12.12 by Іваненко Іван; after that date the bot restores the cell |
 | `Шевченко Тарас (12.12 → Іваненко Іван)` | the same, typed by hand (also understood) |
+| `Шевченко Тарас (12.12)`, `Шевченко Тарас 12.12.2026` | once, as typed by hand |
+| `Шевченко Тарас (з 09.01)` or `(с 09.01)` | every week starting from that date |
 
 The bot creates the service tabs `Учасники` and `Журнал` itself.
 
@@ -37,13 +39,16 @@ python -m venv .venv && .venv/bin/pip install -r requirements.txt
 cp .env.example .env   # fill in the token, sheet id, group id, service account path
 .venv/bin/python bot.py
 python test_sheet.py   # parser checks, no network
+python test_bot.py     # handler scenarios with a fake sheet and fake Telegram
 ```
 
 The Google service account needs the Sheets API and editor access to the sheet. The bot must be an admin of the group.
 
-One codebase serves several groups: run one process per group, each with its own `.env` (`python bot.py /path/to/group.env`). On a server use the systemd template `deploy/stand-bot@.service`: put the config in `/etc/stand-bot/<name>.env` and run `systemctl enable --now stand-bot@<name>`.
+One codebase serves several groups: one process per group, each with its own env file (`python bot.py /path/to/group.env`).
 
-New server (Debian/Ubuntu, as root): `sh deploy/setup.sh` adds swap, the `standbot` user, the code in `/opt/public-witnessing-bot` and the service template; run it again to update.
+On a server (Debian/Ubuntu, as root): `sh deploy/setup.sh <name>` puts the code in `/opt/pwb-<name>` and installs the systemd template; put the config in `/etc/stand-bot/<name>.env` and run `systemctl enable --now stand-bot@<name>`. Run `setup.sh <name>` again to update only that instance. Details: [docs/OPS.md](docs/OPS.md).
+
+How the code is organised: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## License
 
