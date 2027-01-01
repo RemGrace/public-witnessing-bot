@@ -5,7 +5,8 @@ Telegram bot for signing up to stand shifts. The Google Sheet is the only databa
 ## Read first
 1. This file.
 2. `_/NOW.md` (local, not in git): what is live, what is in progress, what waits for the owner.
-3. For a task: the matching `_/tracks/<topic>.md`; `docs/ARCHITECTURE.md` before changing code; `docs/OPS.md` before touching the server.
+3. Before proposing or changing any behaviour: `_/spec/README.md` (local). It holds how the bot must work, by area, with who decided it and what was rejected. Search it first: `python ./_/spec/check.py find <word>`.
+4. For a task: the matching `_/tracks/<topic>.md`; `docs/ARCHITECTURE.md` before changing code; `docs/OPS.md` before touching the server.
 
 ## Files
 | File | What |
@@ -24,4 +25,6 @@ Telegram bot for signing up to stand shifts. The Google Sheet is the only databa
 - Anything that reaches the sheet goes through `Store.write` (it refuses to overwrite a cell changed by hand). Names from the sheet go into HTML messages: `parse_cell` strips `<` `>`; do not bypass it.
 - A new button: a new `@button` function; check ownership of the cell and the date inside it. Data of a button is attacker-controlled.
 - Commits and PRs in English, no AI attribution lines.
-- Owner's requests and decisions are recorded in `_/tracks/` and `_/DECISIONS.md` the moment they are made; update `_/NOW.md` at the end of a session.
+- Never contradict a recorded decision silently. Tell the owner: how it is decided now (date, who), what you propose, whether it changes the decision, what else it touches.
+- The moment the owner decides something: his words go to `_/words.md` verbatim, the rule to `_/spec/<area>.md`, the work to `_/tracks/`. After a prod release: a line in `_/CHANGES.md`. Then `python ./_/spec/check.py` must say ok. Update `_/NOW.md` at the end of a session.
+- Everything of this project lives inside this folder (videos: `_/video`).

@@ -9,11 +9,11 @@ Interface languages: Ukrainian and Russian. Each member picks a language in sett
 - Registration via `/start`, only for members of the group (`getChatMember`).
 - Schedule as an image: a snapshot of the sheet itself (PDF export of the grid range, rasterized with PyMuPDF), with a list of hours in the next 7 days that still need people. If the export fails, a drawn image is used.
 - Sign-up for a weekly shift or for a single date. Cancel with a confirmation step. Change your name: the bot updates all of your cells.
-- Replacements: "can't come" posts a request to the group topic with a "Можу замінити" button and DMs members with notifications on; the first volunteer is written into the sheet.
+- Replacements: "can't come" posts a request to the group topic with a "Можу замінити" button (no mass DMs); the first volunteer is written into the sheet. Once the shift is over, the request is struck through and loses its button.
 - Group posts: weekly schedule image, a morning "today" post when hours are short of people (with "I can" buttons), a "place freed" post when someone cancels for today or tomorrow and the hour is short, a polite auto-reply in the replacements topic.
 - Reminders the evening before and/or the morning of the shift, with "can't come" and "not coming because of the weather" buttons.
 - Weather (optional, `WEATHER=lat,lon`, Open-Meteo, no key): rain, snow or extreme heat in the forecast is shown next to the hour; on such hours the bot does not call for people. "Not coming because of the weather" keeps the person in the schedule, tells the group, and no replacement is searched. Whether to come is up to each person.
-- Coordinator menu for group admins: post now, replace on behalf of a member, cleanup.
+- Coordinator menu for group admins: ask for a replacement on behalf of a member, post the schedule or the "today" post now, choose the days and hour of both posts (off by default).
 - Nightly cleanup: one-time entries with past dates are erased, past replacements are reverted.
 - Every change is logged to the `Журнал` tab.
 
