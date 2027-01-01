@@ -25,7 +25,7 @@ load_env(sys.argv[1] if len(sys.argv) > 1 else ".env")
 from telegram import (BotCommand, InlineKeyboardButton as Btn, InlineKeyboardMarkup as Kb,  # noqa: E402
                       ReplyKeyboardMarkup, Update)
 from telegram.constants import ParseMode  # noqa: E402
-from telegram.error import BadRequest, NetworkError, TelegramError  # noqa: E402
+from telegram.error import BadRequest, NetworkError, RetryAfter, TelegramError  # noqa: E402
 from telegram.ext import (Application, CallbackQueryHandler, CommandHandler, ContextTypes, PicklePersistence,  # noqa: E402
                           Defaults, MessageHandler, filters)
 
@@ -478,13 +478,65 @@ def requests(ctx) -> dict:
     return ctx.bot_data.setdefault("requests", {})
 
 
-async def close_requests(ctx, match, mark="REPLACE_STALE_MARK"):
-    """Запис скасовано або зміна минула: відкриті запити на заміну закреслюємо, кнопку прибираємо."""
+async def close_requests(ctx, match):
+    """Запис скасовано: відкриті запити на заміну закреслюємо, кнопку прибираємо."""
     for key in [k for k, v in requests(ctx).items() if match(k) and v["state"] == "open"]:
         r = requests(ctx).pop(key)
         with lang(GROUP_LANG), suppress(TelegramError):
-            await ctx.bot.edit_message_text(f"<s>{r['html']}</s>\n\n{getattr(T, mark)}", chat_id=GROUP_ID,
+            await ctx.bot.edit_message_text(f"<s>{r['html']}</s>\n\n{T.REPLACE_STALE_MARK}", chat_id=GROUP_ID,
                                             message_id=r["mid"], reply_markup=None)
+
+
+def freed_posts(ctx) -> dict:
+    """message_id -> (date, slot key, html) - відкриті повідомлення «Звільнилось місце» в групі."""
+    return ctx.bot_data.setdefault("freed", {})
+
+
+async def close_past(ctx):
+    """Зміна минула: у повідомленнях групи про неї прибираємо кнопку. Telegram не відповів - спробуємо за хвилину."""
+    live = [k for k, v in requests(ctx).items() if v["state"] == "open"]
+    post = ctx.bot_data.get("today_live")   # останній пост «Сьогодні»: {"d", "mid", "slots": години з кнопками}
+    if not (live or freed_posts(ctx) or post):
+        return
+    grid = store.grid(today())
+    slots = {s.key: s for s in grid.slots}
+
+    def past(d, slot):   # години в таблиці вже немає - чекаємо кінця дня
+        return ended(d, slot) if slot else d < today()
+
+    async def edit(call) -> bool:
+        try:
+            await call
+        except BadRequest:   # повідомлення видалили або воно вже таке
+            pass
+        except (NetworkError, RetryAfter) as e:
+            log.info("Минуле повідомлення в групі не закрито, повторимо: %s", e)
+            return False
+        return True
+
+    def strike(mid, html):
+        return edit(ctx.bot.edit_message_text(f"<s>{html}</s>\n\n{T.REPLACE_PAST_MARK}", chat_id=GROUP_ID,
+                                              message_id=mid, reply_markup=None))
+
+    with lang(GROUP_LANG):
+        for k in live:
+            r = requests(ctx).get(k)
+            if r and r["state"] == "open" and past(k[2], next((s for s in grid.slots if k[0] in s.rows), None)) \
+                    and await strike(r["mid"], r["html"]) and requests(ctx).get(k) is r:
+                requests(ctx).pop(k)
+        for mid, (d, key, html) in list(freed_posts(ctx).items()):
+            if past(d, slots.get(key)) and await strike(mid, html):
+                freed_posts(ctx).pop(mid, None)
+        if post and any(past(post["d"], slots.get(k)) for k in post["slots"]):
+            kb = today_message(grid, post["d"], wx_names(ctx, post["d"]))[1] if post["d"] == today() else None
+            if await edit(ctx.bot.edit_message_reply_markup(GROUP_ID, post["mid"], reply_markup=kb)):
+                track_today(ctx, post["d"], post["mid"], kb)
+
+
+def track_today(ctx, d, mid, kb):
+    """Запам'ятати, які години ще мають кнопки під постом «Сьогодні»."""
+    slots = [b.callback_data.split(":", 2)[2] for row in kb.inline_keyboard for b in row] if kb else []
+    ctx.bot_data["today_live"] = {"d": d, "mid": mid, "slots": slots} if slots else None
 
 
 async def post_replacement(ctx, e: Entry, d, requester_id) -> bool:
@@ -601,7 +653,9 @@ async def post_today(ctx, force=False):
     with lang(GROUP_LANG):
         text, kb, needed = today_message(grid, d, wx_names(ctx, d))
         if text and (needed or force):
-            return await to_group(ctx.bot, TOPIC_TODAY, text, kb)
+            msg = await to_group(ctx.bot, TOPIC_TODAY, text, kb)
+            track_today(ctx, d, msg.message_id, kb)
+            return msg
 
 
 async def post_freed(ctx, e):
@@ -618,8 +672,9 @@ async def post_freed(ctx, e):
         return
     with lang(GROUP_LANG):
         kb = Kb([[Btn(T.BTN_TODAY.format(slot=e.slot.label), callback_data=f"f:{d:%Y%m%d}:{e.slot.key}")]])
-        await to_group(ctx.bot, TOPIC_REPLACE, T.FREED.format(
-            day=T.DAYS_FULL[d.weekday()], date=ddmm(d), slot=e.slot.label, n=need), kb)
+        text = T.FREED.format(day=T.DAYS_FULL[d.weekday()], date=ddmm(d), slot=e.slot.label, n=need)
+        msg = await to_group(ctx.bot, TOPIC_REPLACE, text, kb)
+        freed_posts(ctx)[msg.message_id] = (d, e.slot.key, text.split("\n\n")[0])
 
 
 async def today_signup(update: Update, ctx, a, m, freed=False):
@@ -640,6 +695,10 @@ async def today_signup(update: Update, ctx, a, m, freed=False):
             need = MIN_PEOPLE - len(people)
             text, kb = ((T.FREED.format(n=need, **args), q.message.reply_markup) if need > 0 else
                         (T.FREED_DONE.format(names=", ".join(people), **args), None))
+            if kb:
+                freed_posts(ctx)[q.message.message_id] = (d, s.key, text.split("\n\n")[0])
+            else:   # людей вистачає - закривати вже нічого
+                freed_posts(ctx).pop(q.message.message_id, None)
             await q.edit_message_text(text, reply_markup=kb)
     if any(same_person(p, m["name"]) for p in grid.people_on(d, s)):
         return await q.answer(T.ALREADY, show_alert=True)
@@ -1175,8 +1234,8 @@ async def cleanup_job(ctx):
         cleanup()
     except Exception:   # таблицю щойно правили або Google не відповів: решту прибирання робимо, таблицю - наступної ночі
         log.exception("Нічне очищення таблиці не вдалося")
-    await close_requests(ctx, lambda k: k[2] < today(), "REPLACE_PAST_MARK")
-    for k in [k for k in requests(ctx) if k[2] < today()]:   # знайдені заміни за минулі дні
+    await close_past(ctx)
+    for k in [k for k, v in requests(ctx).items() if k[2] < today() and v["state"] != "open"]:   # знайдені заміни за минулі дні
         requests(ctx).pop(k)
     for k in [k for k in wx_out(ctx) if k[2] < today()]:   # «не вийду через погоду» за минулі дні
         wx_out(ctx).pop(k)
@@ -1252,6 +1311,7 @@ def main():
     app.add_error_handler(on_error)
     jq = app.job_queue
     jq.run_repeating(refresh_job, 15, first=15)   # копія таблиці свіжа: ручні правки видно за ~15 с
+    jq.run_repeating(close_past, 60, first=30)
     late = {"misfire_grace_time": 600}   # бот був зайнятий у ту секунду - виконати із запізненням, а не пропустити
     jq.run_daily(cleanup_job, hhmm("00:05"), job_kwargs=late)
     for key in POSTS:

@@ -244,6 +244,61 @@ async def test_replacement_for_past_shift():
     assert text == T.STALE and not w.group()
 
 
+def at(*when):
+    """Перевести годинник."""
+    global NOW
+    NOW = datetime(*when, tzinfo=sheet.TZ)
+
+
+async def test_past_shift_closes_group_messages():
+    start = NOW
+    try:
+        w = World()
+        edit = w.bot.edit_message_text
+        await w.press(ANNA, "q:3:1:20261207")   # понеділок 14:00-15:00
+        key = (3, 1, date(2026, 12, 7))
+        mid = w.bot_data["requests"][key]["mid"]
+        at(2026, 12, 7, 14, 59)
+        await bot.close_past(w.ctx(0))
+        assert key in w.bot_data["requests"] and not edit.await_count   # зміна ще триває
+        at(2026, 12, 7, 15, 0)
+        edit.side_effect = bot.NetworkError("обрив")
+        await bot.close_past(w.ctx(0))
+        assert key in w.bot_data["requests"]   # не вдалося - спробуємо ще раз
+        edit.side_effect = None
+        await bot.close_past(w.ctx(0))
+        assert key not in w.bot_data["requests"] and edit.await_args.kwargs["message_id"] == mid
+        assert T.REPLACE_PAST_MARK in edit.await_args.args[0] and edit.await_args.kwargs["reply_markup"] is None
+        n = edit.await_count
+        await bot.close_past(w.ctx(0))
+        assert edit.await_count == n   # один раз
+    finally:
+        at(*start.timetuple()[:5])
+
+
+async def test_past_shift_closes_freed_and_today():
+    start = NOW
+    try:
+        w = World()
+        e = w.store.grid(NOW.date()).entry_at(4, 6)   # Петренко Олег, субота 05.12, 14:00
+        w.store.write([(4, 6, "")])
+        await bot.post_freed(w.ctx(0), e)
+        assert len(w.bot_data["freed"]) == 1
+        await bot.post_today(w.ctx(0))
+        assert w.bot_data["today_live"]["slots"] == ["1400", "1500", "1600"]
+        at(2026, 12, 4, 15, 0)
+        await bot.close_past(w.ctx(0))
+        kb = w.bot.edit_message_reply_markup.await_args.kwargs["reply_markup"]
+        assert len(kb.inline_keyboard) == 2 and w.bot_data["today_live"]["slots"] == ["1500", "1600"]
+        assert len(w.bot_data["freed"]) == 1   # субота ще попереду
+        at(2026, 12, 5, 15, 0)
+        await bot.close_past(w.ctx(0))
+        assert w.bot.edit_message_reply_markup.await_args.kwargs["reply_markup"] is None and not w.bot_data["today_live"]
+        assert not w.bot_data["freed"] and T.REPLACE_PAST_MARK in w.bot.edit_message_text.await_args.args[0]
+    finally:
+        at(*start.timetuple()[:5])
+
+
 async def test_sub_refuses():
     w = World()
     await w.press(ANNA, "q:3:1:20261207")
